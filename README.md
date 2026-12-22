@@ -1,4 +1,18 @@
 # Codex 续航 · 自动版
+
+> **项目尚未完善。欢迎自愿提出建议或提交 Pull Request，帮忙继续完善。**
+### 待验证的完善方向
+
+以下是静态审阅发现的潜在问题，尚未构建、运行或复现：
+
+**构建兼容性**：说明要求 Swift 5.9+，但 ResumeMacApp.swift 使用了 macOS 26 的 glassEffect；旧 SDK 可能无法编译。
+
+**续跑记账**：Codex 在后台时，未提交的尝试可能仍被计数，导致同一回合之后不再被选择（Controller.swift、Desktop.swift）。
+
+**错误处理**：thread/read 的非超时错误可能直接跳过该任务，使本次扫描静默漏掉它（RPC.swift）。
+
+
+
 macOS 14+ / Apple Silicon。在原生玻璃支持版本上使用 Liquid Glass。使用同机官方 ChatGPT/Pub Codex CLI，不使用 API Key。只在 App 内主动开启后才续跑。
 1. 解压并打开。定位已登录的 Codex 账号；需要登录时点「连接 ChatGPT」，只在 OpenAI 官方浏览器页面输入。
 2. 选原任务或开启「全部自动续跑」。如果新 App 请求辅助功能，在系统设置仅授权此 App。
