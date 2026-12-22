@@ -1,0 +1,91 @@
+{
+  "cases" : [
+    {
+      "case" : "implementation",
+      "detail" : {
+        "ephemeral" : false,
+        "id" : "11111111-1111-4111-8111-111111111111",
+        "name" : "implementation",
+        "parentThreadId" : null,
+        "source" : "vscode",
+        "status" : {
+          "type" : "notLoaded"
+        },
+        "turns" : [
+          {
+            "error" : {
+              "codexErrorInfo" : "usageLimitExceeded",
+              "message" : "[redacted]"
+            },
+            "id" : "aaaaaaaa-aaaa-4aaa-8aaa-000000000001",
+            "items" : [
+
+            ],
+            "status" : "failed"
+          }
+        ]
+      },
+      "expectedCandidate" : true,
+      "row" : {
+        "id" : "11111111-1111-4111-8111-111111111111",
+        "name" : "implementation",
+        "source" : "vscode",
+        "status" : {
+          "type" : "notLoaded"
+        }
+      }
+    },
+    {
+      "case" : "management",
+      "detail" : {
+        "ephemeral" : false,
+        "id" : "22222222-2222-4222-8222-222222222222",
+        "name" : "management",
+        "parentThreadId" : null,
+        "source" : "vscode",
+        "status" : {
+          "type" : "notLoaded"
+        },
+        "turns" : [
+          {
+            "error" : {
+              "codexErrorInfo" : "usageLimitExceeded",
+              "message" : "[redacted]"
+            },
+            "id" : "aaaaaaaa-aaaa-4aaa-8aaa-000000000011",
+            "items" : [
+
+            ],
+            "status" : "failed"
+          },
+          {
+            "error" : null,
+            "id" : "aaaaaaaa-aaaa-4aaa-8aaa-000000000012",
+            "items" : [
+
+            ],
+            "status" : "interrupted"
+          }
+        ]
+      },
+      "expectedCandidate" : false,
+      "row" : {
+        "id" : "22222222-2222-4222-8222-222222222222",
+        "name" : "management",
+        "source" : "vscode",
+        "status" : {
+          "type" : "notLoaded"
+        }
+      }
+    }
+  ],
+  "clientBuild" : 46709,
+  "cliVersion" : "0.179.0",
+  "listBehavior" : {
+    "explicitCurrentAccountOnly" : true,
+    "includedOnFirstPageWithIndexOnly" : true,
+    "includedOnFirstPageWithoutIndexOnly" : false
+  },
+  "purpose" : "Only relevant fields retained. IDs and names replaced. No message content. No real submission.",
+  "recorded" : "2026-12-22 Asia\/Shanghai"
+}

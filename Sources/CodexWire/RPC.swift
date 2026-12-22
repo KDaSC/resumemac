@@ -1,4 +1,5 @@
 import Foundation
+import ResumeCore
 #if canImport(Darwin)
 import Darwin
 #else
@@ -11,9 +12,52 @@ public struct Problem: LocalizedError {
     public var errorDescription: String? { message }
 }
 
+public enum ThreadScopeError: LocalizedError {
+    case unavailable, notVisible
+
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable: return "无法确认当前账号的未归档任务范围"
+        case .notVisible: return "指定聊天未在当前账号的未归档任务中核实"
+        }
+    }
+}
+
 public struct Account: Equatable, Sendable {
     public var identity: String
     public var label: String
+    public internal(set) var userID: String? = nil
+    public internal(set) var selectedID: String? = nil
+    var routingConflict = false
+
+    static func key(_ input: Any?) -> String? {
+        guard let key = input as? String, !key.isEmpty,
+              key == key.trimmingCharacters(in:.whitespacesAndNewlines) else { return nil }
+        return key
+    }
+
+    static func parse(_ result: [String:Any]) -> Account? {
+        guard let a = result["account"] as? [String:Any], a["type"] as? String == "chatgpt" else { return nil }
+        let user = key(result["userId"])
+        let route = key((result["workspaceRouting"] as? [String:Any])?["chatgptAccountId"])
+        let nested = key((a["workspaceRouting"] as? [String:Any])?["chatgptAccountId"])
+        let email = a["email"] as? String ?? ""
+        return Account(identity:email.lowercased() + "|" + (user ?? "") + "|" + (route ?? nested ?? ""),
+                       label:email, userID:user, selectedID:route ?? nested,
+                       routingConflict:route != nil && nested != nil && route != nested)
+    }
+
+    public var keyIssue: String? {
+        if routingConflict { return "账户路由冲突" }
+        if userID == nil { return "缺少用户标识" }
+        if selectedID == nil { return "缺少所选账户标识" }
+        return nil
+    }
+    public static func == (lhs: Account, rhs: Account) -> Bool {
+        guard lhs.userID == rhs.userID, lhs.selectedID == rhs.selectedID,
+              lhs.routingConflict == rhs.routingConflict else { return false }
+        return lhs.keyIssue == nil || lhs.identity == rhs.identity
+    }
 }
 
 public struct Usage: Sendable {
@@ -24,7 +68,21 @@ public struct Usage: Sendable {
     }
     public let account: Account
     public let windows: [Window]
-    public var allowed: Bool { windows.count == 2 && windows.allSatisfy { $0.used < 100 } }
+    public let ordinaryUsageAllowed: Bool?
+    public let restrictionsClear: Bool
+    public let sampledAt: Date
+    public internal(set) var quotaID: String? = nil
+    public var attributionIssue: String? {
+        if let issue = account.keyIssue { return issue }
+        guard let quotaID, Account.key(quotaID) != nil else { return "缺少额度归属标识" }
+        return quotaID == account.selectedID ? nil : "额度归属冲突"
+    }
+    public func fresh(at now: Date) -> Bool {
+        let age = now.timeIntervalSince(sampledAt)
+        return age >= 0 && age < 15
+    }
+    // Diagnostic only: this does not authorize a desktop submission.
+    public var allowed: Bool { ordinaryUsageAllowed == true && restrictionsClear && fresh(at:Date()) && windows.count == 2 && windows.allSatisfy { $0.used < 100 } }
     public var exhausted: [Date?] { windows.filter { $0.used >= 100 }.map(\.reset) }
 }
 
@@ -34,7 +92,13 @@ public struct Job: Identifiable, Sendable {
     public let turn: String
     public let phase: String
     public let modelBlocked: Bool
-    public var resumable: Bool { (phase == "interrupted" || phase == "failed") && !modelBlocked }
+    public let modelError: String?
+    public let quotaInterrupted: Bool
+    public func matches(_ other: Job) -> Bool {
+        id == other.id && title.utf8.elementsEqual(other.title.utf8) && turn == other.turn &&
+        phase == other.phase && quotaInterrupted == other.quotaInterrupted && modelBlocked == other.modelBlocked
+    }
+    public var resumable: Bool { quotaInterrupted && !modelBlocked }
 }
 
 public struct TurnStatus: Sendable {
@@ -72,7 +136,7 @@ public final class RPC {
         server.standardError = FileHandle.nullDevice
         try server.run()
         do {
-            _ = try call("initialize", ["clientInfo": ["name": "resume_mac", "title": "续航", "version": "0.4.0"]])
+            _ = try call("initialize", ["clientInfo": ["name": "resume_mac", "title": "续航", "version": "0.4.4"]])
             try write(["method": "initialized"])
         } catch {
             if server.isRunning { server.terminate() }
@@ -110,11 +174,11 @@ public final class RPC {
             }
         }
     }
-    public func call(_ method: String, _ params: [String: Any] = [:]) throws -> [String: Any] {
+    public func call(_ method: String, _ params: [String: Any] = [:], timeout limit: TimeInterval? = nil) throws -> [String: Any] {
         id += 1
         let rid = id
         try write(["id": rid, "method": method, "params": params])
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let deadline = ProcessInfo.processInfo.systemUptime + min(timeout, limit ?? timeout)
         while ProcessInfo.processInfo.systemUptime < deadline {
             let p = try packet(until: deadline, method: method)
             guard p["id"] as? Int == rid, p["method"] == nil else { continue }
@@ -128,11 +192,7 @@ public final class RPC {
     }
     public func account() throws -> Account? {
         let result = try call("account/read", ["refreshToken": false])
-        guard let a = result["account"] as? [String: Any],
-              a["type"] as? String == "chatgpt",
-              let email = a["email"] as? String, !email.isEmpty else { return nil }
-        let workspace = (a["workspaceId"] ?? a["accountId"] ?? a["organizationId"]) as? String ?? ""
-        return Account(identity: email.lowercased() + "|" + workspace, label: email)
+        return Account.parse(result)
     }
     public func login(open: (URL) -> Void) throws {
         let response = try call("account/login/start", ["type": "chatgpt"])
@@ -158,6 +218,7 @@ public final class RPC {
     public func usage() throws -> Usage {
         guard let account = try account() else { throw Problem("请先连接 ChatGPT") }
         let d = try call("account/rateLimits/read")
+        let sampledAt = Date()
         guard (try self.account()) == account else { throw Problem("账号已变更") }
         let buckets = d["rateLimitsByLimitId"] as? [String: [String: Any]]
         guard let quota = buckets?["codex"] ?? (buckets == nil ? d["rateLimits"] as? [String: Any] : nil) else {
@@ -173,10 +234,18 @@ public final class RPC {
         guard Set(windows.map(\.period)) == Set([300, 10_080]), windows.count == 2 else {
             throw Problem("5 小时或每周额度不完整")
         }
-        return Usage(account: account, windows: windows)
+        let restrictionsClear = (buckets ?? ["codex": quota]).values.allSatisfy { bucket in
+            let reason = bucket["rateLimitReachedType"]
+            return (reason == nil || reason is NSNull) && ["primary", "secondary"].allSatisfy { key in
+                guard let w = bucket[key] as? [String: Any] else { return true }
+                return (w["usedPercent"] as? Double).map { $0 < 100 } == true
+            }
+        }
+        return Usage(account: account, windows: windows, ordinaryUsageAllowed: d["ordinaryUsageAllowed"] as? Bool,
+                     restrictionsClear: restrictionsClear, sampledAt: sampledAt, quotaID:Account.key(d["accountId"]))
     }
-    public func thread(_ id: UUID) throws -> [String: Any] {
-        let d = try call("thread/read", ["threadId": id.uuidString.lowercased(), "includeTurns": true])
+    public func thread(_ id: UUID, timeout: TimeInterval? = nil) throws -> [String: Any] {
+        let d = try call("thread/read", ["threadId": id.uuidString.lowercased(), "includeTurns": true], timeout: timeout)
         guard let thread = d["thread"] as? [String: Any], (thread["id"] as? String)?.lowercased() == id.uuidString.lowercased() else {
             throw Problem("找不到原任务")
         }
@@ -193,61 +262,158 @@ public final class RPC {
         } ?? false
         return TurnStatus(id: id, status: status, hasUserMessage: userMessage)
     }
+    /// Match only the immediate successor of the exact interrupted turn. Later unrelated
+    /// turns (even with identical text) are never proof of this particular dispatch.
+    public static func successorReceipt(_ t: [String: Any], after source: String,
+                                        matches: (String) -> Bool) -> TurnStatus? {
+        guard let turns = t["turns"] as? [[String: Any]],
+              let index = turns.firstIndex(where: { $0["id"] as? String == source }),
+              turns.indices.contains(index + 1) else { return nil }
+        let turn = turns[index + 1]
+        guard let id = turn["id"] as? String, id != source,
+              let state = turn["status"] as? String else { return nil }
+        let messages = ((turn["items"] as? [[String: Any]]) ?? []).filter { $0["type"] as? String == "userMessage" }
+        guard messages.count == 1, let content = messages[0]["content"] as? [[String: Any]],
+              !content.isEmpty, content.allSatisfy({ $0["type"] as? String == "text" && $0["text"] is String }),
+              matches(content.compactMap { $0["text"] as? String }.joined()) else { return nil }
+        return TurnStatus(id: id, status: state, hasUserMessage: true)
+    }
     public func job(_ t: [String: Any], fallback: String) -> Job? {
         guard let identifier = t["id"] as? String, let id = UUID(uuidString: identifier),
               let latest = latest(t), let end = (t["turns"] as? [[String: Any]])?.last else { return nil }
-        let status = (t["status"] as? [String: Any])?["type"] as? String
-        guard ["idle", "notLoaded", "systemError"].contains(status ?? "") else { return nil }
-        let e = (end["error"] as? [String: Any])?["message"] as? String ?? ""
+        guard Self.isInactive(t) else { return nil }
+        let error = end["error"] as? [String: Any] ?? [:]
+        let e = error["message"] as? String ?? ""
+        let code = error["codexErrorInfo"] as? String
+        guard Self.isOriginal(t), t["source"] == nil || Self.interactiveSource(t) else { return nil }
         let blocked = e.range(of: "model.{0,45}(unavailable|not available|not supported)|模型.{0,12}(不可用|不支持)",
                               options: [.regularExpression, .caseInsensitive]) != nil
         let title = (t["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallback
-        return Job(id: id, title: title, turn: latest.id, phase: latest.status, modelBlocked: blocked)
+        return Job(id: id, title: title, turn: latest.id, phase: latest.status, modelBlocked: blocked, modelError: blocked ? e : nil,
+                   quotaInterrupted: latest.status == "failed" && code == "usageLimitExceeded")
     }
+    // threadSource is an analytics label. A desktop-created original can be
+    // "agent_created_thread" without being a subagent.
+    private static func isOriginal(_ row: [String: Any]) -> Bool {
+        row["archived"] as? Bool != true && row["ephemeral"] as? Bool != true &&
+            (row["parentThreadId"] == nil || row["parentThreadId"] is NSNull)
+    }
+
+    private static func interactiveSource(_ row: [String: Any]) -> Bool {
+        let sourceObject = row["source"] as? [String: String]
+        let source = row["source"] as? String ?? (sourceObject?.count == 1 ? sourceObject?["custom"] : nil)
+        return ["cli", "vscode", "appServer", "desktop", "chatgpt"].contains(source ?? "")
+    }
+
+    private static func isInactive(_ row: [String: Any]) -> Bool {
+        let status = (row["status"] as? [String: Any])?["type"] as? String
+        return ["idle", "notLoaded", "systemError"].contains(status ?? "")
+    }
+
+    private static func originalID(_ row: [String: Any]) -> UUID? {
+        guard isOriginal(row), interactiveSource(row), let value = row["id"] as? String else { return nil }
+        return UUID(uuidString: value)
+    }
+
+    private func indexedThreads(limit: Int, cursor: String? = nil, only id: UUID? = nil,
+                                timeout: TimeInterval? = nil) throws -> (rows: [[String: Any]], nextCursor: String?) {
+        var params: [String: Any] = ["limit": limit, "archived": false, "sortKey": "updated_at",
+                                     "currentAccountOnly": true, "useStateDbOnly": true]
+        if let cursor { params["cursor"] = cursor }
+        if let id { params["includedThreadIds"] = [id.uuidString.lowercased()] }
+        let response: [String: Any]
+        do {
+            response = try call("thread/list", params, timeout: timeout)
+        } catch is Problem {
+            // A rejected filter must never cause a retry with a wider scope.
+            throw ThreadScopeError.unavailable
+        }
+        guard let rows = response["data"] as? [[String: Any]] else { throw ThreadScopeError.unavailable }
+        return (rows, response["nextCursor"] as? String)
+    }
+
+    public func selectedJob(_ id: UUID) throws -> Job {
+        let rows = try indexedThreads(limit: 1, only: id).rows
+        guard rows.count == 1, let row = rows.first, Self.originalID(row) == id else {
+            throw ThreadScopeError.notVisible
+        }
+        // Only the detail can establish the latest turn and the exact title.
+        guard Self.isInactive(row), let job = job(try thread(id), fallback: "指定任务") else {
+            throw Problem("无法确认原任务最新状态或任务不符合条件")
+        }
+        return job
+    }
+
     public func recentJobs() throws -> [Job] {
-        let response = try call("thread/list", ["limit": 20, "archived": false, "sortKey": "updated_at"])
-        return (response["data"] as? [[String: Any]] ?? []).compactMap { row in
-            guard let value = row["id"] as? String, let id = UUID(uuidString:value) else { return nil }
+        try indexedThreads(limit: 20).rows.compactMap { row in
+            guard let id = Self.originalID(row) else { return nil }
             let name = (row["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let preview = (row["preview"] as? String).map { String($0.prefix(48)) }
-            return Job(id:id,title:name ?? preview ?? "原任务",turn:"",phase:"",modelBlocked:false)
+            return Job(id:id,title:name ?? preview ?? "原任务",turn:"",phase:"",modelBlocked:false,modelError:nil,quotaInterrupted:false)
         }
     }
+    private struct ScanItem: Codable { let id: UUID; let title: String }
+    private struct ScanContinuation: Codable {
+        var pending: [ScanItem]
+        var nextPage: String?
+        var deferred: [ScanItem]
+    }
+    private static let scanPrefix = "resumemac-queue-v1:"
+    /// A continuation is application state, never a server cursor. Failed items rotate
+    /// behind untouched work, including later pages. No failure implies completion.
     public func candidates(startingAt start: String? = nil) throws -> (jobs: [Job], nextCursor: String?) {
-        var cursor = start
-        var seen = Set<UUID>()
-        var jobs: [Job] = []
-        let started = ProcessInfo.processInfo.systemUptime
-        var pages = 0
-        repeat {
-            pages += 1
-            var p: [String: Any] = ["limit": 25, "archived": false, "sortKey": "updated_at"]
-            if let cursor { p["cursor"] = cursor }
-            let r = try call("thread/list", p)
-            for item in r["data"] as? [[String: Any]] ?? [] {
-                let status = (item["status"] as? [String: Any])?["type"] as? String
-                let source = item["source"] as? String
-                guard ["idle","systemError","notLoaded"].contains(status ?? ""),
-                      let source, ["cli","vscode","appServer","desktop"].contains(source),
-                      let value = item["id"] as? String, let id = UUID(uuidString: value),
-                      seen.insert(id).inserted else { continue }
-                do {
-                    if let candidate = job(try thread(id), fallback: item["name"] as? String ?? "原任务"), candidate.resumable {
-                        jobs.append(candidate)
-                    }
-                } catch let error as WireTimeout {
-                    // Do not silently skip this history page on transport failure.
-                    if jobs.isEmpty { throw error }
-                    return (jobs, cursor)
-                } catch {
-                    // An archived/deleted chat between list and read no longer qualifies.
-                    continue
-                }
+        var state: ScanContinuation
+        if let start, start.hasPrefix(Self.scanPrefix) {
+            guard let bytes = Data(base64Encoded: String(start.dropFirst(Self.scanPrefix.count))),
+                  bytes.count < 1_000_000,
+                  let decoded = try? JSONDecoder().decode(ScanContinuation.self, from: bytes) else {
+                throw Problem("候选队列记录无法核对")
             }
-            let next = r["nextCursor"] as? String
-            if next == cursor { return (jobs, nil) }
-            cursor = next
-        } while cursor != nil && pages < 1 && ProcessInfo.processInfo.systemUptime - started < 12
-        return (jobs, cursor)
+            state = decoded
+        } else {
+            state = ScanContinuation(pending: [], nextPage: start, deferred: [])
+        }
+        // Deferred failures are read only after every untouched page has advanced.
+        if state.pending.isEmpty && state.nextPage == nil && !state.deferred.isEmpty {
+            state.pending = state.deferred
+            state.deferred = []
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        var jobs: [Job] = []
+        var retries: [ScanItem] = []
+        var loadedPage = false
+        var attempted = 0
+        repeat {
+            if state.pending.isEmpty && !loadedPage {
+                let previous = state.nextPage
+                let page = try indexedThreads(limit: 25, cursor: previous,
+                                              timeout: max(0.01, deadline - ProcessInfo.processInfo.systemUptime))
+                state.nextPage = page.nextCursor
+                if let previous, previous == state.nextPage { throw Problem("候选分页游标未前进") }
+                var seen = Set<UUID>()
+                state.pending = page.rows.compactMap { row in
+                    guard Self.isInactive(row), let id = Self.originalID(row), seen.insert(id).inserted else { return nil }
+                    return ScanItem(id: id, title: row["name"] as? String ?? "原任务")
+                }
+                loadedPage = true
+            }
+            guard !state.pending.isEmpty, attempted < 3,
+                  ProcessInfo.processInfo.systemUptime < deadline else { break }
+            let item = state.pending.removeFirst()
+            attempted += 1
+            do {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if let candidate = job(try thread(item.id, timeout: min(1.5, remaining)), fallback: item.title),
+                   candidate.resumable || candidate.modelBlocked { jobs.append(candidate) }
+            } catch {
+                // Unknown transport/protocol failures are retryable read work, never
+                // permission to submit and never grounds to drop a candidate.
+                retries.append(item)
+            }
+        } while !state.pending.isEmpty
+        state.deferred.append(contentsOf: retries)
+        if state.pending.isEmpty, state.deferred.isEmpty { return (jobs, state.nextPage) }
+        let bytes = try JSONEncoder().encode(state)
+        return (jobs, Self.scanPrefix + bytes.base64EncodedString())
     }
 }

@@ -1,19 +1,6 @@
 import Foundation
-public enum Origin: String, Codable, Equatable { case automatic, desktop, app }
-public enum Choice: Equatable { case send(String, Origin), conflict, unknown }
 public enum Submission { case notSubmitted, submitted, unknown }
 public enum Policy {
-    public static func choose(desktop: String?, app: String) -> Choice {
-        guard let desktop else { return .unknown }
-        let d = !desktop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let a = !app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        switch (d, a) {
-        case (true, true): return .conflict
-        case (true, false): return .send(desktop, .desktop)
-        case (false, true): return .send(app, .app)
-        case (false, false): return .send("继续", .automatic)
-        }
-    }
     public static func next(now: Date, exhaustedResets: [Date?]) -> Date {
         guard !exhaustedResets.isEmpty, exhaustedResets.allSatisfy({ $0 != nil }),
               let last = exhaustedResets.compactMap({ $0 }).max(), last.addingTimeInterval(60) > now else {
@@ -23,5 +10,39 @@ public enum Policy {
     }
     public static func canRetry(_ signal: Submission, attempts: Int) -> Bool {
         signal == .notSubmitted && attempts == 1
+    }
+}
+
+public enum FinalCheck: Equatable {
+    case ready, account, quota, quotaUnknown, task, input, wake
+}
+
+extension Policy {
+    public static func finalCheck(accountMatches: Bool, allowance: Bool?, taskMatches: Bool,
+                                  inputClear: Bool, sameWake: Bool) -> FinalCheck {
+        guard sameWake else { return .wake }
+        guard inputClear else { return .input }
+        guard accountMatches else { return .account }
+        guard let allowance else { return .quotaUnknown }
+        guard allowance else { return .quota }
+        return taskMatches ? .ready : .task
+    }
+}
+
+public enum WindowBlock: String, CaseIterable {
+    case permission, appClosed, loading, wrongTask, obstructed, ambiguous, noComposer, otherEditor, userActive
+    public var shouldRetry: Bool { self == .loading }
+}
+
+public enum ReceiptProgress: String, Codable, Equatable, Sendable {
+    case pending, delivered, started, expired, rejected
+    public static func resolve(previous: Self, evidence: String?, now: Date, until: Date) -> Self {
+        guard previous == .pending || previous == .delivered else { return previous }
+        guard now < until else { return .expired }
+        if let evidence {
+            if ["failed", "interrupted"].contains(evidence) { return .rejected }
+            return ["inProgress", "completed"].contains(evidence) ? .started : .delivered
+        }
+        return previous
     }
 }

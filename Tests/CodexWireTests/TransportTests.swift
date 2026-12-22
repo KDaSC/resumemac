@@ -81,13 +81,13 @@ final class TransportTests: XCTestCase {
         if m == 'thread/read':
             v=x['params']['threadId']
             i=ids.index(v)
-            status=['completed','interrupted','failed','interrupted'][i]
-            error={'message':'This model is unavailable'} if i == 2 else None
+            status=['completed','interrupted','failed','failed'][i]
+            error={'message':'This model is unavailable'} if i == 2 else ({'codexErrorInfo':'usageLimitExceeded','message':'Quota unavailable'} if i == 3 else None)
             r['result']={'thread':{'id':v,'status':{'type':'idle'},'turns':[{'id':v,'status':status,'error':error}]}}
         """))
         let page = try RPC(binary:exe, timeout:2).candidates()
-        XCTAssertEqual(page.jobs.count,1)
-        XCTAssertEqual(page.jobs[0].id.uuidString,"00000000-0000-0000-0000-000000000003")
+        XCTAssertEqual(page.jobs.filter(\.resumable).map { $0.id.uuidString },["00000000-0000-0000-0000-000000000003"])
+        XCTAssertEqual(page.jobs.filter(\.modelBlocked).map { $0.id.uuidString },["00000000-0000-0000-0000-000000000002"])
         XCTAssertEqual(page.nextCursor,"page2")
     }
     func testInstalledCodexReadOnlyInIsolatedProfile() throws {
@@ -107,5 +107,43 @@ final class TransportTests: XCTestCase {
         let receipt = rpc.latest(thread,matching:"继续")
         XCTAssertEqual(receipt?.id,"b")
         XCTAssertEqual(receipt?.hasUserMessage,false)
+    }
+}
+
+extension TransportTests {
+    func testDelayedReceiptMatchesOnlyImmediateSuccessor() {
+        func row(_ id: String, _ text: String, status: String = "inProgress") -> [String: Any] {
+            ["id":id, "status":status, "items":[["type":"userMessage","content":[["type":"text","text":text]]]]]
+        }
+        let old = row("old","未完成", status:"interrupted")
+        let fresh = row("next","继续")
+        let different = row("other","手动消息")
+        XCTAssertNil(RPC.successorReceipt(["turns":[old]],after:"old") { $0 == "继续" })
+        XCTAssertEqual(RPC.successorReceipt(["turns":[old,fresh,different]],after:"old") { $0 == "继续" }?.id, "next")
+        XCTAssertNil(RPC.successorReceipt(["turns":[old,different,fresh]],after:"old") { $0 == "继续" })
+        XCTAssertNil(RPC.successorReceipt(["turns":[fresh]],after:"old") { $0 == "继续" })
+    }
+}
+
+extension TransportTests {
+    func testBackendPermissionMatrixThroughProductionParser() throws {
+        for permission in ["False", "None", "True"] {
+            for restricted in [false, true] {
+                let exe = try fixture(Self.server("""
+                    if m == 'account/read': r['result']={'userId':'fixture-user','account':{'type':'chatgpt','email':'fixture@example.invalid','workspaceName':'fixture'}}
+                    if m == 'account/rateLimits/read':
+                        r['result']={'ordinaryUsageAllowed':\(permission),'rateLimitsByLimitId':{'codex':{'rateLimitReachedType':\(restricted ? "'workspace_member_usage_limit_reached'" : "None"),'primary':{'windowDurationMins':300,'usedPercent':23},'secondary':{'windowDurationMins':10080,'usedPercent':43}}}}
+                """))
+                XCTAssertEqual(try RPC(binary:exe, timeout:2).usage().allowed, permission == "True" && !restricted)
+            }
+        }
+    }
+    func testObjectDesktopSourceIsDiscovered() throws {
+        let exe = try fixture(Self.server("""
+            v='00000000-0000-0000-0000-000000000001'
+            if m == 'thread/list': r['result']={'data':[{'id':v,'source':{'custom':'chatgpt'},'status':{'type':'idle'}}]}
+            if m == 'thread/read': r['result']={'thread':{'id':v,'status':{'type':'idle'},'turns':[{'id':'old','status':'failed','error':{'codexErrorInfo':'usageLimitExceeded','message':'Quota unavailable'}}]}}
+        """))
+        XCTAssertEqual(try RPC(binary:exe,timeout:2).candidates().jobs.count, 1)
     }
 }
