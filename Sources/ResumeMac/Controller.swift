@@ -50,9 +50,15 @@ final class Controller: ObservableObject {
     }
     private var registeredAccount: Account?
     private var registeredJob: Job?
-    var inspectDesktop: @Sendable (Job, String, Usage) throws -> Report = {
-        try Preflight.inspect($0, marker:$1, usage:$2)
+    var makeConsole: () -> ConsoleGuard = { ConsoleGuard() }
+    var inspectDesktop: @Sendable (Job, String, Usage, ConsoleGuard) throws -> Report = {
+        try Preflight.inspect($0, marker:$1, usage:$2, console:$3)
     }
+    var inspectLink: @Sendable (UUID, Account?, ConsoleGuard) throws -> String = {
+        try NativeLinkProbe.inspect(id:$0,expectedAccount:$1,console:$2)
+    }
+    var countdownTick: () async throws -> Void = { try await Task.sleep(for:.seconds(1)) }
+    private var linkTask: Task<Void,Never>?
 
     private func invalidateRegistration() {
         registeredID = nil
@@ -105,15 +111,20 @@ final class Controller: ObservableObject {
         }
     }
 
-    private func singleCheck(delay: Int) async {
-        let epoch = wakeEpoch
+    private func countdown(_ delay:Int, action:String) async throws {
         for seconds in (0..<delay).reversed() {
-            guard !Task.isCancelled else { return }
-            self.status = "请切回原聊天并停止操作 · 约 \(seconds + 1) 秒后只读检查"
-            do { try await Task.sleep(for:.seconds(1)) } catch { return }
+            try Task.checkCancellation()
+            status = "请切回原聊天并停止操作 · 约 \(seconds + 1) 秒后" + action
+            try await countdownTick()
         }
+        try Task.checkCancellation()
+    }
+
+    private func singleCheck(delay: Int, console: ConsoleGuard? = nil) async {
+        let epoch = wakeEpoch
+        do { try await countdown(delay,action:"只读检查") } catch { return }
         if epoch == wakeEpoch {
-            _ = await self.check(manual:true)
+            _ = await self.check(manual:true,initialConsole:console)
         } else {
             desktopStatus = Report.paused("倒计时期间系统唤醒").message
         }
@@ -123,7 +134,68 @@ final class Controller: ObservableObject {
         self.quotaDue = nil
     }
 
-    func acceptance(id: UUID, suffix: String) async -> String {
+    // An explicit, one-shot action. It never sets a marker, registers a job or starts the monitor.
+    @discardableResult func diagnoseLink() -> Task<Void,Never>? {
+        guard linkTask == nil, !enabled, !connecting, !running, !all, let id = selection,
+              let account, account.keyIssue == nil else { return nil }
+        let epoch = wakeEpoch
+        enabled = true
+        running = true
+        desktopStatus = "等待核对聊天链接 · 可点暂停取消"
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.linkResult(id:id,account:account,epoch:epoch)
+            switch result {
+            case .success(let text): self.desktopStatus = text
+            case .failure(let report): self.desktopStatus = report.message
+            }
+            self.status = "单次链接核对结束 · 未填写或发送"
+            self.linkTask = nil
+            self.running = false
+            self.enabled = false
+        }
+        linkTask = task
+        return task
+    }
+
+    func cliLinkResult(id:UUID) async -> Result<String,Report> {
+        await linkResult(id:id,account:nil,epoch:wakeEpoch)
+    }
+
+    private func linkResult(id:UUID, account expected:Account?, epoch:Int) async -> Result<String,Report> {
+        func stillSelected() -> Bool {
+            expected == nil || (!all && selection == id && account == expected)
+        }
+        do {
+            try await countdown(13,action:"核对聊天链接")
+            guard epoch == wakeEpoch, stillSelected() else {
+                throw Report.paused("倒计时期间系统唤醒或核对目标变化")
+            }
+            let console = makeConsole(), probe = inspectLink
+            status = "正在核对聊天链接 · 请勿操作剪贴板"
+            let worker = Task.detached {
+                try Task.checkCancellation()
+                try console.uninterrupted()
+                return try probe(id,expected,console)
+            }
+            // The worker may have copied the link. Wait for its restoration attempt even on pause.
+            let text = try await withTaskCancellationHandler(operation:{ try await worker.value },
+                                                              onCancel:{ worker.cancel() })
+            guard !Task.isCancelled, epoch == wakeEpoch, stillSelected() else {
+                throw Report.paused("剪贴板已恢复 · 已取消、系统唤醒或目标变化，本次结果失效")
+            }
+            try console.uninterrupted()
+            return .success(text)
+        } catch let report as Report {
+            return .failure(report)
+        } catch is CancellationError {
+            return .failure(.paused("已取消链接核对"))
+        } catch {
+            return .failure(.unknown("核对聊天链接失败，请检查客户端状态和剪贴板"))
+        }
+    }
+
+    func acceptance(id: UUID, suffix: String, console: ConsoleGuard) async -> String {
         let epoch = wakeEpoch
         selection = id
         marker = suffix
@@ -135,8 +207,11 @@ final class Controller: ObservableObject {
         guard registeredID == id else { return "登记未通过 · " + desktopStatus }
         bound = account
         enabled = true
-        await singleCheck(delay:0)
+        await singleCheck(delay:0,console:console)
         guard !Task.isCancelled, epoch == wakeEpoch else { return "暂停 · 检查中断或系统唤醒" }
+        do { try console.uninterrupted() }
+        catch let report as Report { return report.message }
+        catch { return "未知 · 无法复查当前会话" }
         let quota = usage?.attributionIssue ?? (usage == nil ? "不可读" : "归属匹配")
         let task = candidates.isEmpty ? "无有效中断候选" : "有中断候选"
         return "登记通过 · 额度" + quota + " · " + task + " · " + desktopStatus
@@ -204,6 +279,7 @@ final class Controller: ObservableObject {
     }
 
     func pasteLink(_ input: String) {
+        guard linkTask == nil else { return }
         let raw = input.trimmingCharacters(in:.whitespacesAndNewlines)
         if let id = UUID(uuidString:raw) { select(id); return }
         guard let url = URL(string:raw), url.scheme == "codex", url.host == "threads",
@@ -239,6 +315,11 @@ final class Controller: ObservableObject {
     }
 
     func pause() {
+        if let linkTask {
+            status = "正在停止核对 · 等待剪贴板检查结束"
+            linkTask.cancel()
+            return
+        }
         invalidateRegistration()
         desktopStatus = "已暂停，请重新登记"
         if running {
@@ -285,7 +366,7 @@ final class Controller: ObservableObject {
         taskStatus = "原候选已失效"
     }
 
-    func check(now: Date = Date(), manual: Bool = false) async -> Date {
+    func check(now: Date = Date(), manual: Bool = false, initialConsole: ConsoleGuard? = nil) async -> Date {
         let epoch = wakeEpoch
         let fallback = now.addingTimeInterval(3600)
         guard enabled, !running, all || selection != nil else { return fallback }
@@ -297,6 +378,14 @@ final class Controller: ObservableObject {
         var selectedJob: Job?
         var scopeIssue: ThreadScopeError?
         let target = all ? nil : selection
+        // Start a passive watch before RPC. An interrupted watch can veto desktop
+        // observations, but never prevents quota or candidate updates.
+        let console: ConsoleGuard?
+        if let target, target == registeredID, manual || registeredJob?.resumable == true {
+            console = initialConsole ?? makeConsole()
+        } else {
+            console = nil
+        }
         let cursor = historyCursor
         let quota = readUsage, tasks = readTasks, identity = readIdentity
         let refreshQuota = !all || (quotaDue ?? .distantPast) <= now
@@ -408,13 +497,20 @@ final class Controller: ObservableObject {
             invalidateRegistration()
             result = .unknown(scopeIssue.localizedDescription)
         } else {
-            result = epoch == wakeEpoch ? await desktopCheck(target, selectedJob, manual:manual) : .paused("检查期间系统唤醒")
+            result = epoch == wakeEpoch ? await desktopCheck(target, selectedJob, manual:manual,console:console) : .paused("检查期间系统唤醒")
         }
         guard enabled, !Task.isCancelled else { return fallback }
         if epoch != wakeEpoch {
             desktopStatus = Report.paused("检查期间系统唤醒").message
         } else if case .observed = result, usage?.allowed != true {
             desktopStatus = Report.paused("返回时额度快照无效").message
+        } else if case .observed = result {
+            do {
+                guard let console else { throw Report.unknown("缺少当前会话检查") }
+                try console.uninterrupted()
+                desktopStatus = result.message
+            } catch let report as Report { desktopStatus = report.message }
+            catch { desktopStatus = "未知 · 无法复查当前会话" }
         } else { desktopStatus = result.message }
         status = manual ? "单次诊断结束 · 未发送" : "仅检测，不填写、不发送"
         return min(quotaDue ?? fallback, all ? scanDue ?? fallback : .distantFuture)
@@ -423,7 +519,7 @@ final class Controller: ObservableObject {
     private struct IdentityMismatch: Error {}
     private struct ChangedTurn: Error {}
 
-    private func desktopCheck(_ id: UUID?, _ job: Job?, manual: Bool) async -> Report {
+    private func desktopCheck(_ id: UUID?, _ job: Job?, manual: Bool, console: ConsoleGuard?) async -> Report {
         guard let id else { return .paused("全部任务模式只扫描，不检查桌面") }
         guard let job, job.id == id, !job.turn.isEmpty else { return .unknown("原任务状态无法核对") }
         if let old = registeredJob, !old.matches(job) {
@@ -441,9 +537,11 @@ final class Controller: ObservableObject {
         guard usage.fresh(at:Date()) else { return .paused("额度快照已过期或时间异常") }
         guard usage.allowed else { return .paused("额度未确认可用 · " + describe(usage)) }
         guard registeredJob != nil, registeredID == id, registeredAccount == usage.account else { return .paused("请先登记指定聊天的完整标记") }
+        guard let console else { return .unknown("缺少当前会话检查") }
         let tasks = readTasks, identity = readIdentity, probe = inspectDesktop, text = marker
         do {
             try Preflight.validate(job, marker:text)
+            try console.uninterrupted()
             let worker = Task.detached { () throws -> Report in
                 let latest = try tasks(id,nil)
                 guard latest.jobs.count == 1, let current = latest.jobs.first,
@@ -451,11 +549,11 @@ final class Controller: ObservableObject {
                     throw ChangedTurn()
                 }
                 try Preflight.validate(current, marker:text)
-                guard current.title == job.title else { throw Report.paused("原任务标题变化") }
                 guard try identity() == usage.account else { throw IdentityMismatch() }
                 try Task.checkCancellation()
                 guard usage.allowed else { throw Report.paused("额度快照已过期") }
-                return try probe(current,text,usage)
+                try console.uninterrupted()
+                return try probe(current,text,usage,console)
             }
             return try await withTaskCancellationHandler(operation:{ try await worker.value }, onCancel:{ worker.cancel() })
         } catch is IdentityMismatch {

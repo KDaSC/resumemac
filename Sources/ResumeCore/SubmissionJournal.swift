@@ -5,8 +5,9 @@ import Darwin
 import Glibc
 #endif
 
-/// A journal is not authorization to send. The caller must additionally possess a
-/// verified account/desktop binding and an atomic expected-turn submission API.
+/// Tracks a single interrupted turn across attempts and restarts. The caller
+/// must still check the account, original turn, window and editor immediately
+/// before acting. A local reservation cannot make a desktop action atomic.
 public struct SubmissionBinding: Codable, Equatable, Sendable {
     public let user: String
     public let workspace: String

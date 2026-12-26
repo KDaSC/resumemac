@@ -3,8 +3,18 @@ import CodexWire
 import Carbon
 
 struct Activity {
-    static var idleSeconds: Double { [CGEventType.keyDown,.mouseMoved,.leftMouseDown,.rightMouseDown,.scrollWheel,.flagsChanged,.leftMouseDragged]
-        .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0) }.min() ?? 0 }
+    static var idleSeconds: Double {
+        let events: [CGEventType] = [.keyDown,.keyUp,.flagsChanged,.mouseMoved,.scrollWheel,
+                                    .leftMouseDown,.leftMouseUp,.leftMouseDragged,
+                                    .rightMouseDown,.rightMouseUp,.rightMouseDragged,
+                                    .otherMouseDown,.otherMouseUp,.otherMouseDragged]
+        return events.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0) }
+            .map { $0.isFinite ? $0 : 0 }.min() ?? 0
+    }
+    static func quiet(idle:TimeInterval, elapsed:TimeInterval) -> Bool {
+        // A slow RPC must not let activity during this sample age out of the 8 s window.
+        elapsed >= 0 && idle.isFinite && idle > elapsed + 8
+    }
     let seconds = Activity.idleSeconds
     let source: String?
     init() {
@@ -42,15 +52,18 @@ func frame(_ item: AXUIElement) throws -> CGRect {
     return CGRect(origin:point,size:size)
 }
 
-struct Desktop {
+final class Desktop {
     let console: ConsoleGuard
     let pid: pid_t
     let app: AXUIElement
     let window: AXUIElement
     let binding: Binding
     let name: String
+    private let identity: WindowIdentity
+    private let allowSystemCursor: Bool
+    private var pinned: WindowControls?
 
-    init(_ binding: Binding, name: String, console: ConsoleGuard = ConsoleGuard()) throws {
+    init(_ binding: Binding, name: String, console: ConsoleGuard = ConsoleGuard(), readOnly: Bool = false) throws {
         self.console = console
         guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
             throw Report.unknown("现有权限不足，未请求授权")
@@ -68,9 +81,15 @@ struct Desktop {
             throw Report.unknown("应用根角色不是可确认的 AXApplication")
         }
         window = try element(app,kAXFocusedWindowAttribute)
+        let bundle = front.bundleURL.flatMap(Bundle.init(url:))
+        let build = bundle?.object(forInfoDictionaryKey:"CFBundleVersion") as? String
+        identity = try WindowIdentity(name:name, title:value(window,kAXTitleAttribute) as? String,
+                                      readOnly:readOnly, bundleID:front.bundleIdentifier,
+                                      path:front.bundleURL?.path, build:build)
+        allowSystemCursor = readOnly && build == "48034" && identity.title == "ChatGPT"
     }
 
-    func verify(_ field: AXUIElement? = nil) throws {
+    private func verifyWindow(_ field: AXUIElement? = nil) throws {
         try Task.checkCancellation()
         try console.verify(pid:pid)
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
@@ -81,7 +100,7 @@ struct Desktop {
         guard front else { throw Report.paused("应用失去前台") }
         guard try CFEqual(window,element(app,kAXFocusedWindowAttribute)) else { throw Report.paused("焦点窗口已切换") }
         guard let title = value(window,kAXTitleAttribute) as? String else { throw Report.unknown("窗口标题不可读") }
-        guard title == name else { throw Report.paused("窗口标题不匹配") }
+        guard title.utf8.elementsEqual(identity.title.utf8) else { throw Report.paused("窗口标题不匹配") }
         if let field {
             try Probe.requireFocus(CFEqual(field,element(app,kAXFocusedUIElementAttribute)))
             guard let focused = value(field,kAXFocusedAttribute) as? Bool else { throw Report.unknown("输入区 AXFocused 不可读") }
@@ -90,36 +109,48 @@ struct Desktop {
         }
     }
 
-    func editor() throws -> AXUIElement? {
-        try verify()
+    func verify(_ field: AXUIElement) throws {
+        guard let current = try checkedControls(), CFEqual(current.field,field) else {
+            throw Report.paused("当前聊天或输入框已变化")
+        }
+    }
+
+    func editor() throws -> AXUIElement? { try checkedControls()?.field }
+
+    // Only the first empty shell is retryable. Later samples must retain all three elements.
+    func checkedControls() throws -> WindowControls? {
+        try verifyWindow()
         let bounds = try frame(window)
-        var pending = [window], headers = [String](), fields = [AXUIElement]()
-        var count = 0, web = 0
+        var pending = [window], headers = [AXUIElement](), fields = [AXUIElement](), pages = [AXUIElement]()
+        var count = 0
         while let item = pending.popLast() {
             count += 1
             guard count <= 2000, let role = value(item,kAXRoleAttribute) as? String else {
                 throw Report.unknown("窗口结构无法完整核对")
             }
-            if role == "AXWebArea" { web += 1 }
-            let subrole = value(item,kAXSubroleAttribute) as? String
-            if Probe.excluded(role,subrole) { continue }
-            if role == "AXPopUpButton", let rect = try? frame(item),
-               Probe.header(rect,window:bounds),
-               let title = value(item,kAXTitleAttribute) as? String { headers.append(title) }
-            if ["AXTextArea","AXTextField"].contains(role) { fields.append(item); continue }
-            if let children = value(item,kAXChildrenAttribute) as? [AXUIElement] {
-                pending.append(contentsOf:children)
+            if role == "AXWebArea" { pages.append(item) }
+            if Probe.excluded(role,value(item,kAXSubroleAttribute) as? String) { continue }
+            if role == "AXPopUpButton", let rect = try? frame(item), Probe.header(rect,window:bounds) {
+                headers.append(item)
             }
+            if ["AXTextArea","AXTextField"].contains(role) { fields.append(item); continue }
+            if role != "AXStaticText" { pending.append(contentsOf:try children(item)) }
         }
-        try verify()
-        if web == 0 && fields.isEmpty && headers.isEmpty { return nil }
-        try binding.checkTitle(name,window:value(window,kAXTitleAttribute) as? String,headers:headers)
-        guard fields.count == 1, let field = fields.first else { throw Report.unknown("正文输入区数量异常") }
-        guard value(field,kAXRoleAttribute) as? String == "AXTextArea" else { throw Report.unknown("输入区角色不匹配") }
-        let rect = try frame(field)
-        guard bounds.contains(rect) else { throw Report.unknown("输入区超出当前窗口") }
-        try verify(field)
-        return field
+        try verifyWindow()
+        if pinned == nil && pages.isEmpty && fields.isEmpty && headers.isEmpty { return nil }
+        guard fields.count == 1, let field = fields.first,
+              value(field,kAXRoleAttribute) as? String == "AXTextArea",
+              bounds.contains(try frame(field)) else { throw Report.unknown("无法确认唯一的窗口内输入区") }
+        let index = try identity.headerIndex(pages:pages.map { value($0,kAXTitleAttribute) as? String },
+                                             headers:headers.map { value($0,kAXTitleAttribute) as? String ?? "" })
+        let controls = WindowControls(header:headers[index],webArea:pages[0],field:field)
+        if let pinned, !pinned.matches(controls) { throw Report.paused("网页、标题控件或输入框已切换") }
+        try identity.checkParents(header:controls.header,field:field,web:controls.webArea,
+                                  parent:{ try element($0,kAXParentAttribute) },
+                                  role:{ value($0,kAXRoleAttribute) as? String },equal:{ CFEqual($0,$1) })
+        try verifyWindow(field)
+        pinned = controls
+        return controls
     }
 
     private func children(_ node: AXUIElement) throws -> [AXUIElement] {
@@ -142,38 +173,24 @@ struct Desktop {
                                                     kCGNullWindowID) as? [[String:Any]] else {
             throw Report.unknown("窗口列表不可读")
         }
-        let main = try frame(window)
-        var icon: CGRect?
-        // CG orders windows front to back. Only inspect overlapping windows in front of this one.
-        for row in rows {
-            guard let owner = row["kCGWindowOwnerPID"] as? Int32,
-                  let layer = row["kCGWindowLayer"] as? Int,
-                  let bounds = row["kCGWindowBounds"] as? NSDictionary,
-                  let box = CGRect(dictionaryRepresentation:bounds) else {
-                throw Report.unknown("窗口归属或边界不可读")
-            }
-            if owner == pid && layer == 0 && box == main { return icon }
-            guard !box.isEmpty, box.intersects(editor.insetBy(dx:-48,dy:-160)) else { continue }
-            if layer == 20 { throw Report.paused("输入区附近有疑似选字浮窗") }
-            guard owner == pid, layer == 3, icon == nil,
-                  let windows = value(app,kAXWindowsAttribute) as? [AXUIElement] else {
-                throw Report.unknown("输入区附近有未确认浮窗")
-            }
-            let matches = windows.filter { (try? frame($0)) == box }
-            guard matches.count == 1, let dialog = matches.first,
-                  value(dialog,kAXRoleAttribute) as? String == "AXWindow",
-                  value(dialog,kAXSubroleAttribute) as? String == "AXDialog" else {
-                throw Report.unknown("无法唯一关联输入法图标窗口")
-            }
-            let items = try children(dialog)
-            guard let item = items.first else { throw Report.unknown("输入法图标结构不可读") }
-            try NearbyWindow(sameProcess:owner == pid,layer:layer,dialog:true,
-                             singleButton:items.count == 1 && value(item,kAXRoleAttribute) as? String == "AXButton",
-                             identifier:value(item,kAXIdentifierAttribute) as? String,
-                             description:value(item,kAXDescriptionAttribute) as? String).verifyIcon(source:source)
-            icon = box
+        guard let box = try InputOverlay.icon(in:rows,editor:editor,main:frame(window),pid:pid,
+                                              allowCursor:allowSystemCursor) else { return nil }
+        guard let windows = value(app,kAXWindowsAttribute) as? [AXUIElement] else {
+            throw Report.unknown("输入区附近有未确认浮窗")
         }
-        throw Report.unknown("公开窗口列表未匹配当前窗口边界")
+        let matches = windows.filter { (try? frame($0)) == box }
+        guard matches.count == 1, let dialog = matches.first,
+              value(dialog,kAXRoleAttribute) as? String == "AXWindow",
+              value(dialog,kAXSubroleAttribute) as? String == "AXDialog" else {
+            throw Report.unknown("无法唯一关联输入法图标窗口")
+        }
+        let items = try children(dialog)
+        guard let item = items.first else { throw Report.unknown("输入法图标结构不可读") }
+        try NearbyWindow(sameProcess:true,layer:3,dialog:true,
+                         singleButton:items.count == 1 && value(item,kAXRoleAttribute) as? String == "AXButton",
+                         identifier:value(item,kAXIdentifierAttribute) as? String,
+                         description:value(item,kAXDescriptionAttribute) as? String).verifyIcon(source:source)
+        return box
     }
 
     func readSelection(_ field: AXUIElement) throws -> NSRange {
@@ -186,7 +203,7 @@ struct Desktop {
     }
 
     func sample(_ field: AXUIElement, source: String) throws -> ComposerSnapshot {
-        try verify(field)
+        try verifyWindow(field)
         let icon = try popup(frame(field),source:source)
         guard let text = value(field,kAXValueAttribute) as? String else { throw Report.unknown("正文不可读") }
         let range = try readSelection(field)
@@ -225,7 +242,7 @@ struct Desktop {
             return .init(classes:try classes(node),leaves:leaves)
         }
         let editorClasses = try classes(field)
-        try verify(field)
+        try verifyWindow(field)
         guard let current = value(field,kAXValueAttribute) as? String,
               current.utf8.elementsEqual(text.utf8), try readSelection(field) == range else {
             throw Report.paused("采样期间正文或选区变化")
@@ -236,12 +253,12 @@ struct Desktop {
 }
 
 public enum Preflight {
-    public static func initialStop() -> Report? {
+    package static func initialStop(_ console:ConsoleGuard) -> Report? {
         guard Activity.idleSeconds > 8 else { return .paused("启动时检测到近期用户活动") }
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" else {
             return .paused("启动时客户端不在前台")
         }
-        do { try checkConsole(ConsoleGuard()) }
+        do { try checkConsole(console) }
         catch let report as Report { return report }
         catch { return .unknown("当前会话不可确认") }
         return nil
@@ -258,12 +275,11 @@ public enum Preflight {
         _ = try Binding(id: job.id, marker: marker).validate(job.title)
     }
 
-    public static func inspect(_ job: Job, marker: String, usage: Usage) throws -> Report {
+    package static func inspect(_ job: Job, marker: String, usage: Usage, console:ConsoleGuard) throws -> Report {
         let binding = Binding(id:job.id,marker:marker)
 
         try binding.validateMarker()
         if let issue = usage.attributionIssue { throw Report.unknown(issue) }
-        let console = ConsoleGuard()
         try checkConsole(console)
         let initial = Activity()
         guard initial.seconds > 8 else { throw Report.paused("检测到近期用户活动") }
@@ -279,20 +295,20 @@ public enum Preflight {
                 throw Report.paused("原任务回合或状态已变化")
             }
             let title = try binding.validate(latest.title)
-            guard title == job.title else { throw Report.paused("原任务标题变化") }
+            guard title.utf8.elementsEqual(job.title.utf8) else { throw Report.paused("原任务标题变化") }
             try Task.checkCancellation()
             try checkConsole(console)
             guard usage.allowed else { throw Report.paused("额度快照已过期") }
             return title
         }
         let name = try recheck()
-        let desktop = try Desktop(binding,name:name,console:console)
+        let desktop = try Desktop(binding,name:name,console:console,readOnly:true)
         let first = try Probe.waitForBody(retry:true, sample:desktop.editor)
         guard let source = initial.source, !source.isEmpty else { throw Report.unknown("输入源不可读") }
         let before = try desktop.sample(first,source:source)
         Thread.sleep(forTimeInterval:0.4)
         let updated = try recheck()
-        guard name == updated else { throw Report.paused("聊天名称已变化") }
+        guard name.utf8.elementsEqual(updated.utf8) else { throw Report.paused("聊天名称已变化") }
         let second = try Probe.waitForBody(retry:false, sample:desktop.editor)
         guard CFEqual(first,second) else { throw Report.paused("输入区已切换") }
         let after = try desktop.sample(second,source:source)
@@ -303,7 +319,7 @@ public enum Preflight {
         let result = ComposerSnapshot.classify(before,after)
         try desktop.verify(second)
         try Task.checkCancellation()
-        guard Activity.idleSeconds > 8 else { throw Report.paused("返回前检测到活动") }
+        try console.uninterrupted()
         guard usage.allowed else { throw Report.paused("返回时额度快照无效") }
         return result
     }

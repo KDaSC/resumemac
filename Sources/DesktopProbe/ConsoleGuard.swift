@@ -8,6 +8,39 @@ struct ConsoleEvidence {
     var awake: Bool?
     var focused: Bool?
 
+    // NSNumber(1) can bridge to Bool. Require an actual CFBoolean for session and AX flags.
+    static func flag(_ value:Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    static func read(_ session:[String:Any], user:uid_t, awake:Bool?,
+                     focus:() throws -> Bool?) throws -> ConsoleEvidence {
+        let lockFlag = session["CGSSessionScreenIsLocked"]
+        let locked = flag(lockFlag)
+        // An unlocked session can omit this key. A present but invalid key is inconclusive.
+        guard lockFlag == nil || locked != nil else { throw Report.unknown("锁屏标志格式异常") }
+        guard let id = session[kCGSessionUserIDKey] as? NSNumber, CFGetTypeID(id) == CFNumberGetTypeID(),
+              !CFNumberIsFloatType(id), let owner = id as? uid_t else {
+            throw Report.unknown("控制台用户标识不可读")
+        }
+        var result = ConsoleEvidence(onConsole:flag(session[kCGSessionOnConsoleKey]),
+                                     loginDone:flag(session[kCGSessionLoginDoneKey]),
+                                     sameUser:owner == user,locked:locked,awake:awake,focused:nil)
+        if locked != true, result.onConsole == true, result.loginDone == true,
+           result.sameUser == true, awake == true {
+            result.focused = try focus()
+        }
+        return result
+    }
+
+    static func allAwake(_ ids:[CGDirectDisplayID], main:CGDirectDisplayID,
+                         check:(CGDirectDisplayID) -> Bool) -> Bool? {
+        guard ids.contains(main), !ids.contains(kCGNullDirectDisplay),
+              Set(ids).count == ids.count else { return nil }
+        return ids.allSatisfy(check)
+    }
+
     func validate() throws {
         if locked == true { throw Report.paused("屏幕已锁定") }
         if onConsole == false || loginDone == false || sameUser == false {
@@ -24,77 +57,119 @@ struct ConsoleEvidence {
 
 // One lifetime per sample, never reset by a wake or a return to the console.
 package final class ConsoleGuard: @unchecked Sendable {
-    private let center: NotificationCenter
     private let lock = NSLock()
     private var invalid = false
-    private var observers = [NSObjectProtocol]()
+    private var boundPID: pid_t?
+    private var observers = [(NotificationCenter,NSObjectProtocol)]()
+    private let idleSeconds: @Sendable () -> TimeInterval
+    private let foregroundPID: (@Sendable () -> pid_t?)?
     private let started = Date()
     private let uptime = ProcessInfo.processInfo.systemUptime
 
-    package convenience init() { self.init(center:NSWorkspace.shared.notificationCenter) }
+    package convenience init() {
+        self.init(center:NSWorkspace.shared.notificationCenter,screenCenter:DistributedNotificationCenter.default(),
+                  appCenter:.default,foregroundPID:{
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app.bundleIdentifier == "com.openai.codex", app.processIdentifier > 0 else { return nil }
+            return app.processIdentifier
+        })
+    }
 
-    init(center:NotificationCenter) {
-        self.center = center
+    init(center:NotificationCenter, screenCenter:NotificationCenter? = nil,
+         appCenter:NotificationCenter? = nil,
+         foregroundPID:(@Sendable () -> pid_t?)? = nil,
+         idleSeconds:@escaping @Sendable () -> TimeInterval = { Activity.idleSeconds }) {
+        self.idleSeconds = idleSeconds
+        self.foregroundPID = foregroundPID
         let changes = [NSWorkspace.willSleepNotification,NSWorkspace.didWakeNotification,
                        NSWorkspace.screensDidSleepNotification,NSWorkspace.screensDidWakeNotification,
-                       NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification]
-        for change in changes {
-            observers.append(center.addObserver(forName:change,object:nil,queue:nil) { [weak self] _ in
-                guard let self else { return }
-                self.lock.lock()
-                self.invalid = true
-                self.lock.unlock()
-            })
+                       NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification,
+                       NSWorkspace.activeSpaceDidChangeNotification,
+                       NSWorkspace.didDeactivateApplicationNotification,NSWorkspace.didActivateApplicationNotification]
+        observe(center,changes)
+        observe(appCenter ?? center,[NSApplication.didChangeScreenParametersNotification])
+        // Supplemental stop signals only. Their absence never establishes an unlocked session.
+        observe(screenCenter ?? center,[.init("com.apple.screenIsLocked"),.init("com.apple.screenIsUnlocked")])
+        // Bind the frontmost client before the first RPC, without touching AX.
+        boundPID = foregroundPID?()
+    }
+    private func observe(_ center:NotificationCenter, _ changes:[Notification.Name]) {
+        for name in changes {
+            let token = center.addObserver(forName:name,object:nil,queue:nil) { [weak self] _ in
+                self?.invalidate()
+            }
+            observers.append((center,token))
         }
     }
-    deinit { for observer in observers { center.removeObserver(observer) } }
+    deinit { for (center,observer) in observers { center.removeObserver(observer) } }
+
+    private func invalidate() { lock.withLock { invalid = true } }
 
     package func uninterrupted() throws {
+        let idle = idleSeconds()
+        let current = foregroundPID?()
         lock.lock(); defer { lock.unlock() }
         let elapsed = ProcessInfo.processInfo.systemUptime - uptime
         guard !invalid, abs(Date().timeIntervalSince(started) - elapsed) < 0.3 else {
-            throw Report.paused("采样期间发生睡眠、唤醒、会话切换或时钟变化")
+            invalid = true
+            throw Report.paused("采样已失效，请重新核对锁屏、唤醒、前台和会话状态")
+        }
+        guard Activity.quiet(idle:idle,elapsed:elapsed) else {
+            invalid = true
+            throw Report.paused("采样前或采样期间检测到用户活动")
+        }
+        if foregroundPID != nil, current == nil || current != boundPID {
+            invalid = true
+            throw Report.paused("检查开始时客户端不在前台或前台进程已变化")
         }
     }
 
     private func displaysAwake() -> Bool? {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0,nil,&count) == .success, count > 0 else { return nil }
-        let capacity = count
-        var ids = [CGDirectDisplayID](repeating:0,count:Int(count))
-        guard CGGetOnlineDisplayList(capacity,&ids,&count) == .success, count == capacity,
-              ids.contains(CGMainDisplayID()) else { return nil }
-        return ids.allSatisfy {
-            $0 != kCGNullDirectDisplay && CGDisplayIsOnline($0) != 0 &&
-            CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0
+        // One extra slot detects a display connecting between the two queries.
+        let expected = count
+        guard expected < UInt32.max else { return nil }
+        var ids = [CGDirectDisplayID](repeating:0,count:Int(expected)+1)
+        guard CGGetOnlineDisplayList(expected+1,&ids,&count) == .success, count == expected else { return nil }
+        ids.removeLast()
+        return ConsoleEvidence.allAwake(ids,main:CGMainDisplayID()) {
+            CGDisplayIsOnline($0) != 0 && CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0
         }
     }
 
     package func verify(pid:pid_t) throws {
-        try uninterrupted()
-        guard let d = CGSessionCopyCurrentDictionary() as? [String:Any] else {
-            throw Report.unknown("控制台会话不可读")
+        try verify(pid:pid) {
+            guard let session = CGSessionCopyCurrentDictionary() as? [String:Any] else {
+                throw Report.unknown("控制台会话不可读")
+            }
+            return try ConsoleEvidence.read(session,user:getuid(),awake:displaysAwake()) {
+                guard AXIsProcessTrusted() else { throw Report.unknown("无法核对系统 AX 焦点，未请求权限") }
+                let front = try element(AXUIElementCreateSystemWide(),kAXFocusedApplicationAttribute)
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(front,&owner) == .success, owner > 0,
+                      let active = ConsoleEvidence.flag(value(front,kAXFrontmostAttribute)),
+                      let current = NSWorkspace.shared.frontmostApplication else {
+                    throw Report.unknown("无法确认前台应用身份")
+                }
+                return active && current.processIdentifier == pid && owner == pid &&
+                    current.bundleIdentifier == "com.openai.codex"
+            }
         }
-        let lockKey = "CGSSessionScreenIsLocked"
-        let locked = d[lockKey] as? Bool
-        guard d[lockKey] == nil || locked != nil else { throw Report.unknown("锁屏标志格式异常") }
-        var evidence = ConsoleEvidence(onConsole:d[kCGSessionOnConsoleKey] as? Bool,
-            loginDone:d[kCGSessionLoginDoneKey] as? Bool,
-            sameUser:(d[kCGSessionUserIDKey] as? UInt32).map { $0 == getuid() },
-            locked:locked,awake:displaysAwake(),focused:nil)
-        if locked == true || evidence.onConsole != true || evidence.sameUser != true ||
-            evidence.loginDone != true || evidence.awake != true { try evidence.validate() }
-        guard AXIsProcessTrusted() else { throw Report.unknown("无法核对系统 AX 焦点，未请求权限") }
-        let front = try element(AXUIElementCreateSystemWide(),kAXFocusedApplicationAttribute)
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(front,&owner) == .success, owner > 0,
-              let active = value(front,kAXFrontmostAttribute) as? Bool,
-              let current = NSWorkspace.shared.frontmostApplication else {
-            throw Report.unknown("无法确认前台应用身份")
+    }
+
+    func verify(pid:pid_t, sample:() throws -> ConsoleEvidence) throws {
+        do {
+            try uninterrupted()
+            try lock.withLock {
+                guard pid > 0, boundPID == nil || boundPID == pid else { throw Report.paused("前台进程已变化") }
+                boundPID = pid
+            }
+            try sample().validate()
+            try uninterrupted()
+        } catch {
+            invalidate()
+            throw error
         }
-        evidence.focused = active && current.processIdentifier == pid && owner == pid &&
-            current.bundleIdentifier == "com.openai.codex"
-        try evidence.validate()
-        try uninterrupted()
     }
 }

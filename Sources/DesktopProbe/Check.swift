@@ -29,13 +29,6 @@ struct Binding {
         }
         return name
     }
-
-    func checkTitle(_ name: String, window: String?, headers: [String]) throws {
-        guard let window, !headers.isEmpty else { throw Report.unknown("当前窗口或顶部标题不可读") }
-        guard window == name, headers.filter({ $0 == name }).count == 1 else {
-            throw Report.paused("窗口或顶部当前聊天与 RPC 不一致")
-        }
-    }
 }
 
 struct Probe {

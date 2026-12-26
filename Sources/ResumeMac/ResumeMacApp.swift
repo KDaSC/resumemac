@@ -29,17 +29,43 @@ enum Launcher {
 
     @MainActor static func main() {
         let args = CommandLine.arguments
+        if args.dropFirst().contains(where: { $0.hasPrefix("--diagnose-link") }) {
+            guard args.count == 3, args[1] == "--diagnose-link-with-clipboard",
+                  let id = UUID(uuidString:args[2]), id.uuidString.lowercased() == args[2].lowercased() else {
+                fputs("用法 --diagnose-link-with-clipboard <UUID>\n", stderr)
+                exit(2)
+            }
+            do { lock = try InstanceLock() }
+            catch {
+                fputs("无法取得单实例锁，请先退出正在运行的续航。\n", stderr)
+                exit(1)
+            }
+            fputs("13 秒后核对。请在前 4 秒切回原聊天并停手。剪贴板须为空或仅含目标深度链接。复制可能留下剪贴板历史。不会填写或发送。\n", stderr)
+            Task { @MainActor in
+                switch await Controller().cliLinkResult(id:id) {
+                case .success(let text):
+                    print(text)
+                    exit(0)
+                case .failure(let report):
+                    fputs(report.message + "\n", stderr)
+                    exit(1)
+                }
+            }
+            RunLoop.main.run()
+            exit(1)
+        }
         if args.dropFirst().first == "--diagnose-read-only" {
             guard args.count == 4, let id = UUID(uuidString:args[2]) else {
                 fputs("用法 --diagnose-read-only <UUID> <marker>\n", stderr)
                 exit(2)
             }
-            if let stop = Preflight.initialStop() {
+            let console = ConsoleGuard()
+            if let stop = Preflight.initialStop(console) {
                 print(stop.message)
                 exit(0)
             }
             Task { @MainActor in
-                print(await Controller().acceptance(id:id,suffix:args[3]))
+                print(await Controller().acceptance(id:id,suffix:args[3],console:console))
                 exit(0)
             }
             RunLoop.main.run()
@@ -178,6 +204,12 @@ struct Dashboard: View {
                         .onSubmit { engine.pasteLink(link) }
                     Button("选定") { engine.pasteLink(link) }.disabled(link.isEmpty)
                 }.disabled(engine.enabled)
+                HStack(alignment:.top,spacing:12) {
+                    Button("核对聊天链接") { engine.diagnoseLink() }
+                        .disabled(offline || engine.selection == nil || engine.account == nil || engine.account?.keyIssue != nil)
+                    Text("无需标题标记。剪贴板须为空或仅含目标深度链接。核对时会复制链接，可能留下剪贴板历史。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
                 HStack {
                     TextField("已有标题末尾的完整标记", text:$engine.marker)
                         .textFieldStyle(.roundedBorder).autocorrectionDisabled()
@@ -186,7 +218,7 @@ struct Dashboard: View {
                     Button("只读诊断") { engine.diagnose() }
                         .disabled(engine.registeredID == nil || engine.registeredID != engine.selection)
                 }
-                Text("标题须以空格和唯一标记结尾。诊断可用于已完成的聊天。请在前 4 秒切回原聊天，之后停止操作，倒计时 13 秒。")
+                Text("登记时，标题须以空格和唯一标记结尾。两种诊断都只查一次。请在前 4 秒切回原聊天并停手，13 秒后开始检查。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

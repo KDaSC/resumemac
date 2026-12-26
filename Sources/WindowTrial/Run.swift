@@ -67,6 +67,8 @@ final class GuardSession: @unchecked Sendable {
                .rightMouseDown,.rightMouseUp,.otherMouseDown,.leftMouseDragged,.scrollWheel].allSatisfy({
                     CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0) > elapsed + 8
               }) else { throw Halt.activity }
+        // The ABC input-source read can wait for the main thread.
+        try console.verify(pid:pid)
         lock.lock(); defer { lock.unlock() }
         guard !invalid else { throw Halt.activity }
     }

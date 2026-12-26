@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import ResumeMac
 @testable import CodexWire
@@ -13,6 +14,7 @@ import XCTest
     }
     private func setup(_ row: Job) -> Controller {
         let c = Controller()
+        c.makeConsole = { ConsoleGuard(center:NotificationCenter(),idleSeconds:{ 60 }) }
         c.pasteLink("codex://threads/" + id.uuidString)
         c.account = account
         c.marker = marker
@@ -25,7 +27,7 @@ import XCTest
             XCTAssertEqual(target,row.id)
             return ([row],nil)
         }
-        c.inspectDesktop = { _,_,_ in XCTFail("不应进入桌面"); return .unknown("unexpected") }
+        c.inspectDesktop = { _,_,_,_ in XCTFail("不应进入桌面"); return .unknown("unexpected") }
         return c
     }
 
@@ -45,7 +47,7 @@ import XCTest
         XCTAssertEqual(c.candidates.map(\.turn),["original"])
         XCTAssertTrue(c.desktopStatus.contains("耗尽"))
         c.readUsage = available
-        c.inspectDesktop = { row,marker,usage in
+        c.inspectDesktop = { row,marker,usage,_ in
             XCTAssertEqual(row.turn,"original")
             XCTAssertEqual(marker,"TEST0411")
             XCTAssertTrue(usage.allowed)
@@ -76,7 +78,7 @@ import XCTest
         c.enabled = true
         _ = await c.check()
         XCTAssertTrue(c.desktopStatus.contains("已完成"))
-        c.inspectDesktop = { _,_,_ in .paused("输入区附近有疑似选字浮窗") }
+        c.inspectDesktop = { _,_,_,_ in .paused("输入区附近有疑似选字浮窗") }
         _ = await c.check(manual:true)
         XCTAssertEqual(c.desktopStatus,"暂停 · 输入区附近有疑似选字浮窗")
         XCTAssertTrue(c.candidates.isEmpty)
@@ -140,18 +142,70 @@ import XCTest
 
     func testAcceptanceUsesManualCheckAndRedacts() async {
         let c = setup(job(completed:true))
-        c.inspectDesktop = { _,_,_ in .observed("空框未确认") }
-        let output = await c.acceptance(id:id,suffix:marker)
+        c.inspectDesktop = { _,_,_,_ in .observed("空框未确认") }
+        let output = await c.acceptance(id:id,suffix:marker,console:c.makeConsole())
         XCTAssertTrue(output.contains("空框未确认"))
         for secret in [marker,id.uuidString,"fixture","聊天 "+marker] { XCTAssertFalse(output.contains(secret)) }
         XCTAssertFalse(c.enabled)
+    }
+
+    func testConsoleChangeDuringRegistrationOrQuotaPreservesCandidatesButStopsProbe() async {
+        let center = NotificationCenter()
+        let c = setup(job())
+        c.makeConsole = { ConsoleGuard(center:center,idleSeconds:{ 60 }) }
+        let original = c.readIdentity
+        c.readIdentity = {
+            center.post(name:NSWorkspace.didDeactivateApplicationNotification,object:nil)
+            center.post(name:NSWorkspace.didActivateApplicationNotification,object:nil)
+            return try original()
+        }
+        let output = await c.acceptance(id:id,suffix:marker,console:c.makeConsole())
+        XCTAssertTrue(output.contains("暂停"))
+        XCTAssertEqual(c.candidates.map(\.turn),["original"])
+        c.readIdentity = original
+        let usage = c.readUsage
+        c.readUsage = {
+            center.post(name:NSWorkspace.screensDidSleepNotification,object:nil)
+            center.post(name:NSWorkspace.screensDidWakeNotification,object:nil)
+            return try usage()
+        }
+        c.enabled = true
+        for manual in [true,false] {
+            _ = await c.check(manual:manual)
+            XCTAssertTrue(c.desktopStatus.contains("暂停"))
+            XCTAssertEqual(c.usage?.allowed,true)
+            XCTAssertEqual(c.candidates.map(\.turn),["original"])
+        }
+        c.all = true
+        c.makeConsole = { XCTFail("全部任务仅扫描"); return ConsoleGuard(center:center,idleSeconds:{ 60 }) }
+        let row = job()
+        c.readTasks = { _,_ in ([row],nil) }
+        _ = await c.check()
+        XCTAssertTrue(c.desktopStatus.contains("只扫描"))
+    }
+
+    func testSameConsoleIsRecheckedBeforePublishingObservation() async {
+        let center = NotificationCenter()
+        let console = ConsoleGuard(center:center,idleSeconds:{ 60 })
+        let c = setup(job(completed:true))
+        c.makeConsole = { XCTFail("CLI 已有采样会话"); return console }
+        c.inspectDesktop = { _,_,_,guardAtProbe in
+            XCTAssertTrue(guardAtProbe === console)
+            center.post(name:Notification.Name("com.apple.screenIsLocked"),object:nil)
+            return .observed("不得显示")
+        }
+        let output = await c.acceptance(id:id,suffix:marker,console:console)
+        XCTAssertTrue(output.contains("暂停"))
+        XCTAssertTrue(c.desktopStatus.contains("暂停"))
+        XCTAssertFalse(output.contains("不得显示"))
+        XCTAssertFalse(c.desktopStatus.contains("不得显示"))
     }
 
     func testUnverifiedThreadScopeStopsRegistrationAndRecheck() async {
         let c = setup(job())
         let verified = c.readTasks
         c.readTasks = { _,_ in throw ThreadScopeError.notVisible }
-        let report = await c.acceptance(id:id,suffix:marker)
+        let report = await c.acceptance(id:id,suffix:marker,console:c.makeConsole())
         XCTAssertTrue(report.contains("未在当前账号"))
         XCTAssertNil(c.registeredID)
         c.readTasks = verified
@@ -178,7 +232,7 @@ import XCTest
         }
         await c.register()
         c.enabled = true
-        c.inspectDesktop = { _,_,_ in
+        c.inspectDesktop = { _,_,_,_ in
             DispatchQueue.main.sync { c.didWake() }
             return .observed("不得显示")
         }
