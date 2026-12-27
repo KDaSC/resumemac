@@ -40,7 +40,7 @@ enum Launcher {
                 fputs("无法取得单实例锁，请先退出正在运行的续航。\n", stderr)
                 exit(1)
             }
-            fputs("13 秒后核对。请在前 4 秒切回原聊天并停手。剪贴板须为空或仅含目标深度链接。复制可能留下剪贴板历史。不会填写或发送。\n", stderr)
+            fputs("请保持解锁，前 4 秒切回原聊天并停手。13 秒后核对，锁屏会取消本次检查。剪贴板须为空或仅含目标深度链接。复制可能留下剪贴板历史。不会填写或发送。\n", stderr)
             Task { @MainActor in
                 switch await Controller().cliLinkResult(id:id) {
                 case .success(let text):
@@ -218,7 +218,7 @@ struct Dashboard: View {
                     Button("只读诊断") { engine.diagnose() }
                         .disabled(engine.registeredID == nil || engine.registeredID != engine.selection)
                 }
-                Text("登记时，标题须以空格和唯一标记结尾。两种诊断都只查一次。请在前 4 秒切回原聊天并停手，13 秒后开始检查。")
+                Text("登记时，标题须以空格和唯一标记结尾。两种诊断都只查一次。前 4 秒切回原聊天并停手，13 秒后检查。锁屏会取消本次诊断。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

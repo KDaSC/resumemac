@@ -58,6 +58,7 @@ final class Controller: ObservableObject {
         try NativeLinkProbe.inspect(id:$0,expectedAccount:$1,console:$2)
     }
     var countdownTick: () async throws -> Void = { try await Task.sleep(for:.seconds(1)) }
+    var watchCountdown: () -> (() throws -> Void) = ConsoleGuard.watchCountdown
     private var linkTask: Task<Void,Never>?
 
     private func invalidateRegistration() {
@@ -111,22 +112,35 @@ final class Controller: ObservableObject {
         }
     }
 
-    private func countdown(_ delay:Int, action:String) async throws {
+    private func countdown(_ delay:Int, action:String) async throws -> ConsoleGuard {
+        try Task.checkCancellation()
+        let checkSession = watchCountdown()
         for seconds in (0..<delay).reversed() {
             try Task.checkCancellation()
+            try checkSession()
             status = "请切回原聊天并停止操作 · 约 \(seconds + 1) 秒后" + action
             try await countdownTick()
         }
         try Task.checkCancellation()
+        // Overlap the two watches to avoid a gap when the foreground PID is bound.
+        let console = makeConsole()
+        try checkSession()
+        return console
     }
 
     private func singleCheck(delay: Int, console: ConsoleGuard? = nil) async {
         let epoch = wakeEpoch
-        do { try await countdown(delay,action:"只读检查") } catch { return }
-        if epoch == wakeEpoch {
-            _ = await self.check(manual:true,initialConsole:console)
-        } else {
-            desktopStatus = Report.paused("倒计时期间系统唤醒").message
+        do {
+            let active: ConsoleGuard?
+            if delay > 0 { active = try await countdown(delay,action:"只读检查") }
+            else { active = console }
+            try Task.checkCancellation()
+            guard epoch == wakeEpoch else { throw Report.paused("倒计时期间系统唤醒") }
+            _ = await self.check(manual:true,initialConsole:active)
+        } catch {
+            guard !Task.isCancelled else { return }
+            desktopStatus = (error as? Report ?? .unknown("无法核实诊断会话")).message
+            status = "只读检查已停止 · 请重新诊断"
         }
         guard !Task.isCancelled else { return }
         self.enabled = false
@@ -167,11 +181,11 @@ final class Controller: ObservableObject {
             expected == nil || (!all && selection == id && account == expected)
         }
         do {
-            try await countdown(13,action:"核对聊天链接")
+            let console = try await countdown(13,action:"核对聊天链接")
             guard epoch == wakeEpoch, stillSelected() else {
                 throw Report.paused("倒计时期间系统唤醒或核对目标变化")
             }
-            let console = makeConsole(), probe = inspectLink
+            let probe = inspectLink
             status = "正在核对聊天链接 · 请勿操作剪贴板"
             let worker = Task.detached {
                 try Task.checkCancellation()

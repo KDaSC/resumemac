@@ -41,17 +41,22 @@ struct ConsoleEvidence {
         return ids.allSatisfy(check)
     }
 
-    func validate() throws {
+    func validateSession() throws {
         if locked == true { throw Report.paused("屏幕已锁定") }
         if onConsole == false || loginDone == false || sameUser == false {
             throw Report.paused("当前用户不在已登录的本机控制台")
         }
         if awake == false { throw Report.paused("显示器休眠或不可用") }
-        if focused == false { throw Report.paused("系统前台焦点已离开原客户端") }
         guard onConsole == true, loginDone == true, sameUser == true,
-              awake == true, focused == true else {
-            throw Report.unknown("无法确认控制台、显示器或系统前台焦点")
+              awake == true else {
+            throw Report.unknown("无法确认控制台或显示器")
         }
+    }
+
+    func validate() throws {
+        try validateSession()
+        guard let focused else { throw Report.unknown("无法确认系统前台焦点") }
+        if !focused { throw Report.paused("系统前台焦点已离开原客户端") }
     }
 }
 
@@ -76,16 +81,18 @@ package final class ConsoleGuard: @unchecked Sendable {
     }
 
     init(center:NotificationCenter, screenCenter:NotificationCenter? = nil,
-         appCenter:NotificationCenter? = nil,
+         appCenter:NotificationCenter? = nil, countdownOnly:Bool = false,
          foregroundPID:(@Sendable () -> pid_t?)? = nil,
          idleSeconds:@escaping @Sendable () -> TimeInterval = { Activity.idleSeconds }) {
         self.idleSeconds = idleSeconds
         self.foregroundPID = foregroundPID
-        let changes = [NSWorkspace.willSleepNotification,NSWorkspace.didWakeNotification,
+        var changes = [NSWorkspace.willSleepNotification,NSWorkspace.didWakeNotification,
                        NSWorkspace.screensDidSleepNotification,NSWorkspace.screensDidWakeNotification,
-                       NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification,
-                       NSWorkspace.activeSpaceDidChangeNotification,
-                       NSWorkspace.didDeactivateApplicationNotification,NSWorkspace.didActivateApplicationNotification]
+                       NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification]
+        if !countdownOnly {
+            changes += [NSWorkspace.activeSpaceDidChangeNotification,NSWorkspace.didDeactivateApplicationNotification,
+                        NSWorkspace.didActivateApplicationNotification]
+        }
         observe(center,changes)
         observe(appCenter ?? center,[NSApplication.didChangeScreenParametersNotification])
         // Supplemental stop signals only. Their absence never establishes an unlocked session.
@@ -104,6 +111,38 @@ package final class ConsoleGuard: @unchecked Sendable {
     deinit { for (center,observer) in observers { center.removeObserver(observer) } }
 
     private func invalidate() { lock.withLock { invalid = true } }
+
+    static func checkSession(session:() -> [String:Any]? = { CGSessionCopyCurrentDictionary() as? [String:Any] },
+                             awake:() -> Bool? = displaysAwake) throws {
+        guard let snapshot = session() else { throw Report.unknown("控制台会话不可读") }
+        let evidence = try ConsoleEvidence.read(snapshot,user:getuid(),awake:awake(),focus:{ nil })
+        try evidence.validateSession()
+    }
+
+    // The countdown allows changing windows. It cannot issue a desktop sample.
+    package static func watchCountdown() -> () throws -> Void {
+        watchCountdown(center:NSWorkspace.shared.notificationCenter,
+                       screenCenter:DistributedNotificationCenter.default(),appCenter:.default,
+                       session:{ CGSessionCopyCurrentDictionary() as? [String:Any] },
+                       awake:displaysAwake)
+    }
+
+    static func watchCountdown(center:NotificationCenter, screenCenter:NotificationCenter? = nil,
+                               appCenter:NotificationCenter? = nil, session:@escaping () -> [String:Any]?,
+                               awake:@escaping () -> Bool?) -> () throws -> Void {
+        let watch = ConsoleGuard(center:center,screenCenter:screenCenter,appCenter:appCenter,countdownOnly:true)
+        return {
+            do {
+                try checkSession(session:session,awake:awake)
+                guard !watch.lock.withLock({ watch.invalid }) else {
+                    throw Report.paused("倒计时期间发生锁屏、唤醒或会话变化，请重新诊断")
+                }
+            } catch {
+                watch.invalidate()
+                throw error
+            }
+        }
+    }
 
     package func uninterrupted() throws {
         let idle = idleSeconds()
@@ -124,7 +163,7 @@ package final class ConsoleGuard: @unchecked Sendable {
         }
     }
 
-    private func displaysAwake() -> Bool? {
+    private static func displaysAwake() -> Bool? {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0,nil,&count) == .success, count > 0 else { return nil }
         // One extra slot detects a display connecting between the two queries.
@@ -143,7 +182,7 @@ package final class ConsoleGuard: @unchecked Sendable {
             guard let session = CGSessionCopyCurrentDictionary() as? [String:Any] else {
                 throw Report.unknown("控制台会话不可读")
             }
-            return try ConsoleEvidence.read(session,user:getuid(),awake:displaysAwake()) {
+            return try ConsoleEvidence.read(session,user:getuid(),awake:Self.displaysAwake()) {
                 guard AXIsProcessTrusted() else { throw Report.unknown("无法核对系统 AX 焦点，未请求权限") }
                 let front = try element(AXUIElementCreateSystemWide(),kAXFocusedApplicationAttribute)
                 var owner: pid_t = 0

@@ -254,12 +254,14 @@ final class Desktop {
 
 public enum Preflight {
     package static func initialStop(_ console:ConsoleGuard) -> Report? {
-        guard Activity.idleSeconds > 8 else { return .paused("启动时检测到近期用户活动") }
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" else {
-            return .paused("启动时客户端不在前台")
-        }
-        do { try checkConsole(console) }
-        catch let report as Report { return report }
+        do {
+            try ConsoleGuard.checkSession()
+            guard Activity.idleSeconds > 8 else { return .paused("启动时检测到近期用户活动") }
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" else {
+                return .paused("启动时客户端不在前台")
+            }
+            try checkConsole(console)
+        } catch let report as Report { return report }
         catch { return .unknown("当前会话不可确认") }
         return nil
     }
