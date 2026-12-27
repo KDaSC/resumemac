@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import DesktopProbe
 
@@ -17,6 +18,72 @@ final class ComposerTests: XCTestCase {
 
     private func blocked(_ a: Sample, _ b: Sample? = nil, line: UInt = #line) {
         if case .observed = Sample.classify(a,b ?? a) { XCTFail("不应分类",line:line) }
+    }
+
+    private func spacer(_ overrides: [String:Any] = [:], missing: String? = nil,
+                        actions: [String]? = ["AXShowMenu","AXScrollToVisible"],
+                        title: String = "ChatGPT", build: String = "48034",
+                        readOnly: Bool = true) throws -> Sample.Control {
+        let identity = try WindowIdentity(name:"fixture",title:title,readOnly:readOnly,
+                                          bundleID:"com.openai.codex",path:"/Applications/ChatGPT.app",build:build)
+        var zero = CGSize.zero
+        let values: [String:Any] = [
+            "AXRole":"AXGroup","AXSubrole":"AXEmptyGroup","AXDOMClassList":["z-20"],
+            "AXSize":AXValueCreate(.cgSize,&zero)!,"AXChildren":[String](),
+            "AXTitle":"","AXDescription":"","AXValue":"","AXDOMIdentifier":"",
+            "AXFocused":false,"AXSelected":false,"AXEnabled":true
+        ]
+        return try Desktop.readOnlySpacer(identity:identity,read:{ key in
+            if key == missing { return (.attributeUnsupported,nil) }
+            guard let value = overrides[key] ?? values[key] else { return (.noValue,nil) }
+            return (.success,value as AnyObject)
+        },actions:{ actions })
+    }
+
+    func testReadOnlySpacerPreservesLayoutAndEditingChecks() throws {
+        let group = try spacer()
+        for original in [sample(),sample("test",empty:false)] {
+            var next = original
+            next.controls.insert(group,at:1)
+            XCTAssertEqual(Sample.classify(next,next),Sample.classify(original,original))
+            guard case .paused = Sample.classify(original,next),
+                  case .paused = Sample.classify(next,original) else { return XCTFail("布局变化未暂停") }
+            var changed = next
+            changed.selection.location = 1
+            blocked(next,changed)
+            changed = next
+            changed.controls.swapAt(1,2)
+            blocked(changed)
+            changed = next
+            changed.controls[1] = .init(role:"AXGroup",label:"",enabled:true)
+            blocked(changed)
+            next.controls.insert(group,at:1)
+            blocked(next)
+        }
+    }
+
+    func testReadOnlySpacerRequiresExactBuildTitleAndDiagnosticMode() {
+        XCTAssertThrowsError(try spacer(build:"48035"))
+        XCTAssertThrowsError(try spacer(readOnly:false))
+        XCTAssertThrowsError(try spacer(title:"fixture"))
+        XCTAssertThrowsError(try spacer(title:"fixture",readOnly:false))
+    }
+
+    func testReadOnlySpacerRejectsMissingEvidenceAndAttachmentSignals() {
+        var nonzero = CGSize(width:0,height:1)
+        let bad: [String:Any] = [
+            "AXRole":"AXImage","AXSubrole":"AXGroup","AXDOMClassList":["z-20","z-20"],
+            "AXSize":AXValueCreate(.cgSize,&nonzero)!,"AXChildren":["file"],
+            "AXTitle":"x","AXDescription":"x","AXValue":"x","AXDOMIdentifier":"x",
+            "AXFocused":true,"AXSelected":true,"AXEnabled":false,
+            "AXURL":"","AXHelp":"","AXFilename":"file"
+        ]
+        for (key,value) in bad {
+            XCTAssertThrowsError(try spacer([key:value]),key)
+            XCTAssertThrowsError(try spacer(missing:key),key)
+        }
+        XCTAssertThrowsError(try spacer(actions:nil))
+        XCTAssertThrowsError(try spacer(actions:["AXShowMenu","AXScrollToVisible","AXPress"]))
     }
 
     func testEmptyRequiresBothHintsAndVoice() {

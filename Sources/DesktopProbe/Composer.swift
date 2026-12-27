@@ -6,6 +6,7 @@ struct ComposerSnapshot {
         let role: String
         let label: String
         let enabled: Bool?
+        var verifiedReadOnlySpacer = false
     }
     struct Paragraph: Equatable {
         var classes: Set<String>
@@ -29,7 +30,9 @@ struct ComposerSnapshot {
         let range = a.selection
         guard range.length == 0, range.location >= 0, range.location <= a.text.utf16.count,
               Range(range,in:a.text) != nil else { return .paused("存在选中内容或选区异常") }
-        let c = a.controls
+        // Keep the full layout through the comparison above. A 7 ↔ 8 transition must pause.
+        var c = a.controls
+        if c.count == 8, c[1].verifiedReadOnlySpacer { c.remove(at:1) }
         guard c.map(\.role) == ["AXTextArea","AXButton","AXPopUpButton","AXImage",
                                "AXPopUpButton","AXButton","AXButton"],
               c[1].label == "添加文件等内容", c[3].label.range(

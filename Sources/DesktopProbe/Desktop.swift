@@ -202,6 +202,33 @@ final class Desktop {
         return NSRange(location:r.location,length:r.length)
     }
 
+    static func readOnlySpacer(identity: WindowIdentity, read: (String) -> (AXError,CFTypeRef?),
+                               actions: () -> [String]?) throws -> ComposerSnapshot.Control {
+        func attribute(_ key: String) -> CFTypeRef? {
+            let (status,result) = read(key)
+            return status == .success ? result : nil
+        }
+        // WindowIdentity accepts this generic title only for the official read-only build 48034.
+        var size = CGSize.zero
+        guard identity.title == "ChatGPT",
+              attribute(kAXRoleAttribute) as? String == "AXGroup",
+              attribute(kAXSubroleAttribute) as? String == "AXEmptyGroup",
+              attribute("AXDOMClassList") as? [String] == ["z-20"],
+              let z = attribute(kAXSizeAttribute), CFGetTypeID(z) == AXValueGetTypeID(),
+              AXValueGetValue(z as! AXValue,.cgSize,&size), size == .zero,
+              (attribute(kAXChildrenAttribute) as? [AXUIElement])?.isEmpty == true,
+              [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,"AXDOMIdentifier"]
+                .allSatisfy({ attribute($0) as? String == "" }),
+              ConsoleEvidence.flag(attribute(kAXFocusedAttribute)) == false,
+              ConsoleEvidence.flag(attribute(kAXSelectedAttribute)) == false,
+              ConsoleEvidence.flag(attribute(kAXEnabledAttribute)) == true,
+              ["AXURL","AXHelp","AXFilename"].allSatisfy({ read($0).0 == .noValue }),
+              actions()?.sorted() == ["AXScrollToVisible","AXShowMenu"] else {
+            throw Report.unknown("输入区额外控件未确认或存在附件")
+        }
+        return .init(role:"AXGroup",label:"",enabled:true,verifiedReadOnlySpacer:true)
+    }
+
     func sample(_ field: AXUIElement, source: String) throws -> ComposerSnapshot {
         try verifyWindow(field)
         let icon = try popup(frame(field),source:source)
@@ -212,10 +239,21 @@ final class Desktop {
             throw Report.unknown("输入区父组不匹配")
         }
         let siblings = try children(parent)
-        guard siblings.count == 7, CFEqual(siblings[0],field) else {
+        guard siblings.count == 7 || siblings.count == 8, CFEqual(siblings[0],field) else {
             throw Report.unknown("存在额外子项、附件或缺少控件")
         }
-        let controls = try siblings.map { item -> ComposerSnapshot.Control in
+        let controls = try siblings.enumerated().map { index,item -> ComposerSnapshot.Control in
+            if siblings.count == 8, index == 1 {
+                return try Self.readOnlySpacer(identity:identity,read:{ key in
+                    var result: CFTypeRef?
+                    let status = AXUIElementCopyAttributeValue(item,key as CFString,&result)
+                    return (status,result)
+                },actions:{
+                    var names: CFArray?
+                    guard AXUIElementCopyActionNames(item,&names) == .success else { return nil }
+                    return names as? [String]
+                })
+            }
             guard let role = value(item,kAXRoleAttribute) as? String else { throw Report.unknown("控件角色不可读") }
             let keys = role == "AXImage" ? [kAXTitleAttribute] : [kAXDescriptionAttribute,kAXTitleAttribute]
             let labels = keys.compactMap { value(item,$0) as? String }

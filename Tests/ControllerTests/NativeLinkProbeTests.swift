@@ -43,6 +43,72 @@ final class NativeLinkProbeTests: XCTestCase {
         XCTAssertTrue((1...17).contains(calls))
     }
 
+    func testClosureWaitsForBothSignalsInEitherOrder() throws {
+        for intermediate: ([Int],Bool?) in [([],true),([42],false)] {
+            var samples: [([Int],Bool?)] = [([42],true),intermediate,([],false)]
+            try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in }) {
+                try XCTUnwrap(samples.isEmpty ? nil : samples.removeFirst())
+            }
+            XCTAssertTrue(samples.isEmpty)
+        }
+    }
+
+    func testClosureRejectsReappearingMenuOrReexpandedHeader() {
+        for partial: ([Int],Bool?) in [([],true),([42],false)] {
+            var samples: [([Int],Bool?)] = [partial,([42],true),([],false)]
+            XCTAssertThrowsError(try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in }) {
+                try XCTUnwrap(samples.isEmpty ? nil : samples.removeFirst())
+            }) { error in
+                guard case .paused = error as? Report else { return XCTFail("应在状态反转时立即暂停") }
+            }
+            XCTAssertEqual(samples.count,1)
+        }
+    }
+
+    func testClosureCancellationStopsBeforeNextSample() async {
+        await Task<Void,Never> {
+            var calls = 0
+            do {
+                try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) {
+                    calls += 1
+                    return calls == 1 ? ([42],false) : ([],false)
+                }
+                XCTFail("取消后不得继续检查")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            XCTAssertEqual(calls,1)
+        }.value
+    }
+
+    func testClosureRejectsChangedOrUnknownMenuAndStopsOnInterruption() {
+        for invalid: ([Int],Bool?) in [([1],true),([42,42],false),([],nil)] {
+            var calls = 0
+            XCTAssertThrowsError(try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in }) {
+                calls += 1
+                return calls == 1 ? invalid : ([],false)
+            })
+            XCTAssertEqual(calls,1)
+        }
+        for pending: ([Int],Bool?) in [([42],false),([],true)] {
+            var calls = 0
+            XCTAssertThrowsError(try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in }) {
+                calls += 1
+                return pending
+            })
+            XCTAssertTrue((1...17).contains(calls))
+        }
+        var calls = 0
+        XCTAssertThrowsError(try NativeLinkMenu.waitForClosure(of:42,same: ==,sleep:{ _ in }) {
+            calls += 1
+            if calls == 1 { return ([],true) }
+            throw Report.paused("焦点变化")
+        }) { XCTAssertEqual($0 as? Report,.paused("焦点变化")) }
+        XCTAssertEqual(calls,2)
+    }
+
     func testRejectsUnknownAndConcealedTypesBeforeReading() throws {
         let empty = try LinkClipboard(revision:4,items:[]) { XCTFail("空剪贴板不应读取数据"); return nil }
         XCTAssertNil(empty.bytes)

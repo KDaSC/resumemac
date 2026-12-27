@@ -31,10 +31,10 @@ package enum NativeLinkProbe {
         }
         let controls = try Probe.waitForBody(retry:true,sample:desktop.checkedControls)
         let menu = NativeLinkMenu(desktop:desktop,controls:controls)
-        try menu.copyAndRestore(usage:usage)
+        let openedMenu = try menu.copyAndRestore(usage:usage)
         do {
             try Task.checkCancellation()
-            guard try menu.closed() else { throw Report.paused("请手动收起未关闭的标题菜单") }
+            try menu.verifyClosure(of:openedMenu)
             guard usage.allowed, try rpc.account() == usage.account,
                   job.matches(try rpc.selectedJob(id)) else { throw Report.paused("复制期间账号、额度或聊天发生变化") }
             try desktop.verify(controls.field)
@@ -50,9 +50,16 @@ package enum NativeLinkProbe {
             try Task.checkCancellation()
             try console.uninterrupted()
             guard usage.allowed, current.allowed else { throw Report.paused("额度快照过期或已受限") }
+            guard try menu.closed() else { throw Report.paused("返回前无法确认标题菜单已收起") }
+            try Task.checkCancellation()
+            try console.uninterrupted()
             return "仅诊断 · 复制时聊天链接匹配 · 剪贴板已恢复 · " + input + " · 未填写或发送"
         } catch let report as Report {
-            throw Report.paused("剪贴板已恢复 · " + report.message)
+            switch report {
+            case .paused(let reason): throw Report.paused("剪贴板已恢复 · " + reason)
+            case .unknown(let reason): throw Report.unknown("剪贴板已恢复 · " + reason)
+            case .observed: throw Report.unknown("剪贴板已恢复 · 无法确认复查结果")
+            }
         } catch {
             throw Report.unknown("剪贴板已恢复 · 复查中断或无法核实当前回合")
         }
@@ -85,7 +92,12 @@ struct NativeLinkMenu {
     }
 
     private func topMenus() throws -> [AXUIElement] {
-        try children(desktop.window).filter { value($0,kAXRoleAttribute) as? String == "AXMenu" }
+        try children(desktop.window).filter {
+            guard let role = value($0,kAXRoleAttribute) as? String else {
+                throw Report.unknown("无法核对窗口内菜单状态")
+            }
+            return role == "AXMenu"
+        }
     }
 
     func closed() throws -> Bool {
@@ -122,7 +134,48 @@ struct NativeLinkMenu {
         throw Report.unknown("无法确认唯一标题菜单。如有菜单弹出，请手动收起")
     }
 
-    func copyAndRestore(usage: Usage) throws {
+    // The menu can disappear before or after AXExpanded changes. Never repeat an action here.
+    static func waitForClosure<Node>(of original: Node, same:(Node,Node) -> Bool,
+                                    sleep:(TimeInterval) -> Void = Thread.sleep(forTimeInterval:),
+                                    sample:() throws -> ([Node], Bool?)) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.9
+        var disappeared = false
+        var collapsed = false
+        for index in 0...16 {
+            if index != 0 { sleep(0.05) }
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+            let (menus, expanded) = try sample()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+            guard let expanded else { throw Report.unknown("标题菜单展开状态不可读") }
+            guard menus.count <= 1, menus.allSatisfy({ same($0,original) }),
+                  !disappeared || menus.isEmpty, !collapsed || !expanded else {
+                throw Report.paused("标题菜单已变化或重新打开，无法确认收起")
+            }
+            disappeared = menus.isEmpty
+            collapsed = !expanded
+            if disappeared && collapsed { return }
+        }
+        throw Report.unknown("未能及时确认标题菜单收起。如仍可见，请手动收起")
+    }
+
+    func verifyClosure(of menu: AXUIElement) throws {
+        try Self.waitForClosure(of:menu,same:{ CFEqual($0,$1) }) {
+            try desktop.console.verify(pid:desktop.pid)
+            guard try CFEqual(desktop.window,element(desktop.app,kAXFocusedWindowAttribute)),
+                  try CFEqual(controls.field,element(desktop.app,kAXFocusedUIElementAttribute)),
+                  ConsoleEvidence.flag(value(controls.field,kAXFocusedAttribute)) == true else {
+                throw Report.paused("等待标题菜单收起时窗口或焦点发生变化")
+            }
+            let menus = try topMenus()
+            let expanded = ConsoleEvidence.flag(value(controls.header,kAXExpandedAttribute))
+            try Task.checkCancellation()
+            try desktop.console.uninterrupted()
+            return (menus,expanded)
+        }
+    }
+
+    func copyAndRestore(usage: Usage) throws -> AXUIElement {
         let board = NSPasteboard.general
         if #available(macOS 15.4,*), board.accessBehavior != .alwaysAllow {
             throw Report.paused("未确认已有剪贴板读取权限，未打开菜单")
@@ -189,6 +242,7 @@ struct NativeLinkMenu {
         Thread.sleep(forTimeInterval:0.15)
         try original.restore(on:board,id:desktop.binding.id)
         guard pressed == .success else { throw Report.unknown("剪贴板已恢复 · 复制动作返回异常") }
+        return menu
     }
 }
 
