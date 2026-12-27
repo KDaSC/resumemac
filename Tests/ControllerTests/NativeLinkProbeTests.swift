@@ -1,9 +1,134 @@
 import AppKit
 import XCTest
+@testable import CodexWire
 @testable import DesktopProbe
 
 final class NativeLinkProbeTests: XCTestCase {
     private let id = UUID(uuidString:"11111111-aaaa-4111-8111-111111111111")!
+
+    private func emptyEditor(icon: CGRect? = nil, model: String = "model") throws -> (EditorPreflight,ComposerSnapshot) {
+        let roles = ["AXTextArea","AXButton","AXPopUpButton","AXImage","AXPopUpButton","AXButton","AXButton"]
+        let labels = ["","添加文件等内容",model,"上下文用量：5%","mode","听写","开启语音聊天"]
+        let controls = zip(roles,labels).map { ComposerSnapshot.Control(role:$0,label:$1,enabled:true) }
+        var range = CFRange(location:0,length:0)
+        let selection = try XCTUnwrap(AXValueCreate(.cfRange,&range))
+        let signals = try EditorPreflight.Signals(selection:NSRange(location:0,length:0)) {
+            switch $0 {
+            case kAXNumberOfCharactersAttribute: return (.success,NSNumber(value:1))
+            case kAXSelectedTextRangesAttribute: return (.success,[selection] as NSArray)
+            case kAXElementBusyAttribute: return (.success,kCFBooleanFalse)
+            default: return (.attributeUnsupported,nil)
+            }
+        }
+        let classes: Set<String> = ["ProseMirror","ProseMirror-focused"]
+        let hints: Set<String> = ["placeholder","before:composer-placeholder"]
+        let preflight = try EditorPreflight(source:"ABC",signals:signals,classes:classes,paragraph:hints,
+                                            leafCount:0,controls:controls,icon:icon)
+        let sample = ComposerSnapshot(text:"\n",selection:signals.selection,classes:classes,
+                                      groups:[.init(classes:hints,leaves:[])],controls:controls,icon:icon)
+        return (preflight,sample)
+    }
+
+    func testEditorPrecheckRejectsUnsafeInputBeforeClipboardOrMenu() {
+        for reason in [Report.paused("选字浮窗"), .unknown("附件状态不明")] {
+            XCTAssertThrowsError(try LinkEditorCheck.beforeCopy(currentSource:{"ABC"},sleep:{ _ in
+                XCTFail("初筛异常后不应等待或重试")
+            },verifyEvents:{},preflight:{ _ in throw reason }) { _ in
+                XCTFail("初筛失败时不得访问剪贴板或打开菜单")
+            }) { error in
+                XCTAssertTrue((error as? Report)?.message.contains("未打开菜单，未访问剪贴板") == true)
+            }
+        }
+    }
+
+    func testEditorPrecheckStopsOnSecondObservationChangeOrInputEvent() throws {
+        let baseline = try emptyEditor().0
+        let changed = try emptyEditor(icon:CGRect(x:0,y:0,width:10,height:10)).0
+        for mode in ["signal","event","source"] {
+            var afterDelay = false
+            XCTAssertThrowsError(try LinkEditorCheck.beforeCopy(
+                currentSource:{ afterDelay && mode == "source" ? "other" : "ABC" },
+                sleep:{ _ in afterDelay = true },
+                verifyEvents:{ if afterDelay && mode == "event" { throw Report.paused("编辑事件") } },
+                preflight:{ _ in afterDelay && mode == "signal" ? changed : baseline }
+            ) { _ in XCTFail("输入变化后不得触碰菜单或剪贴板") })
+            XCTAssertTrue(afterDelay)
+        }
+    }
+
+    func testEditorPrecheckPinsSignalsThroughBodyAndReturn() throws {
+        let (baseline,sample) = try emptyEditor()
+        var current = baseline
+        var reads = 0
+        var event = false
+        let (check,_) = try LinkEditorCheck.beforeCopy(
+            currentSource:{"ABC"},sleep:{ _ in },
+            verifyEvents:{ if event { throw Report.paused("编辑事件") } },
+            preflight:{ _ in reads += 1; return current }
+        ) { _ in XCTAssertEqual(reads,2) }
+        XCTAssertNoThrow(try check.checkedSample { _ in sample })
+        var changed = sample
+        changed.selection.location = 1
+        XCTAssertThrowsError(try check.checkedSample { _ in changed })
+        current = try emptyEditor(icon:CGRect(x:0,y:0,width:10,height:10)).0
+        XCTAssertThrowsError(try check.recheck())
+        XCTAssertThrowsError(try check.checkedSample { _ in XCTFail("初筛变化时不读正文"); return sample })
+        current = baseline
+        XCTAssertThrowsError(try check.checkedSample { _ in event = true; return sample })
+    }
+
+    func testEditorPrecheckDetectsSourceChangeDuringEventDelivery() throws {
+        let baseline = try emptyEditor().0
+        var source = "ABC"
+        var switchSource = false
+        var event = false
+        let (check,_) = try LinkEditorCheck.beforeCopy(
+            currentSource:{ source },sleep:{ _ in },
+            verifyEvents:{ if switchSource { source = "other" } },
+            verifyNow:{ if event { throw Report.paused("编辑事件") } },
+            preflight:{ _ in baseline }
+        ) { _ in }
+        switchSource = true
+        XCTAssertThrowsError(try check.verifySignals())
+        source = "ABC"
+        event = true
+        XCTAssertThrowsError(try check.verifyNow())
+    }
+
+    func testEditorPrecheckDuringMenuSkipsOnlyOverlay() throws {
+        let baseline = try emptyEditor(icon:CGRect(x:0,y:0,width:10,height:10)).0
+        let (check,_) = try LinkEditorCheck.beforeCopy(currentSource:{"ABC"},sleep:{ _ in },
+            verifyEvents:{},preflight:{ _ in baseline }) { _ in }
+        XCTAssertNoThrow(try check.checkBaseline(duringMenu:{ _ in try self.emptyEditor().0 }))
+        XCTAssertThrowsError(try check.checkBaseline(duringMenu:{ _ in try self.emptyEditor(model:"other").0 }))
+        XCTAssertThrowsError(try check.checkBaseline(duringMenu:{ _ in throw Report.paused("输入区忙碌") }))
+    }
+
+    func testLinkTargetRechecksBeforeBothActionsAndNeverCopiesOnChange() throws {
+        let account = Account(identity:"fixture",label:"fixture",userID:"user",selectedID:"route")
+        func job(_ turn: String) -> Job {
+            Job(id:id,title:"test",turn:turn,phase:"failed",modelBlocked:false,modelError:nil,quotaInterrupted:true)
+        }
+        for mode in ["beforeOpen","account","accountDuringRead","turn","expired"] {
+            let usage = Usage(account:account,windows:[300,10080].map{.init(period:$0,used:1,reset:nil)},
+                              ordinaryUsageAllowed:true,restrictionsClear:true,
+                              sampledAt:Date().addingTimeInterval(mode == "expired" ? -20 : 0),quotaID:"route")
+            var current: Account? = mode == "beforeOpen" ? nil : account
+            var opened = false, copied = false
+            let target = LinkTargetCheck(usage:usage,job:job("old"),readAccount:{ current },readJob:{ requested in
+                XCTAssertEqual(requested,self.id)
+                if opened && mode == "accountDuringRead" { current = nil }
+                return job(opened && mode == "turn" ? "new" : "old")
+            })
+            XCTAssertThrowsError(try { () throws -> Void in
+                try target.withCurrentTarget { opened = true }
+                if mode == "account" { current?.selectedID = "other" }
+                try target.withCurrentTarget { copied = true }
+            }())
+            XCTAssertEqual(opened,mode != "beforeOpen" && mode != "expired")
+            XCTAssertFalse(copied)
+        }
+    }
 
     func testOnlyTheUniqueEnabledNativeMenuPathIsSelected() throws {
         let roles = ["copy":"AXMenuItem","sub":"AXMenu","deep":"AXMenuItem","body":"AXButton","link":"AXLink"]

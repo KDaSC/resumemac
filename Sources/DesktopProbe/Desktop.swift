@@ -229,11 +229,7 @@ final class Desktop {
         return .init(role:"AXGroup",label:"",enabled:true,verifiedReadOnlySpacer:true)
     }
 
-    func sample(_ field: AXUIElement, source: String) throws -> ComposerSnapshot {
-        try verifyWindow(field)
-        let icon = try popup(frame(field),source:source)
-        guard let text = value(field,kAXValueAttribute) as? String else { throw Report.unknown("正文不可读") }
-        let range = try readSelection(field)
+    private func composerControls(_ field: AXUIElement, preflight: Bool = false) throws -> [ComposerSnapshot.Control] {
         let parent = try element(field,kAXParentAttribute)
         guard value(parent,kAXRoleAttribute) as? String == "AXGroup" else {
             throw Report.unknown("输入区父组不匹配")
@@ -242,7 +238,7 @@ final class Desktop {
         guard siblings.count == 7 || siblings.count == 8, CFEqual(siblings[0],field) else {
             throw Report.unknown("存在额外子项、附件或缺少控件")
         }
-        let controls = try siblings.enumerated().map { index,item -> ComposerSnapshot.Control in
+        return try siblings.enumerated().map { index,item -> ComposerSnapshot.Control in
             if siblings.count == 8, index == 1 {
                 return try Self.readOnlySpacer(identity:identity,read:{ key in
                     var result: CFTypeRef?
@@ -256,29 +252,89 @@ final class Desktop {
             }
             guard let role = value(item,kAXRoleAttribute) as? String else { throw Report.unknown("控件角色不可读") }
             let keys = role == "AXImage" ? [kAXTitleAttribute] : [kAXDescriptionAttribute,kAXTitleAttribute]
-            let labels = keys.compactMap { value(item,$0) as? String }
+            let labels = preflight && index == 0 ? [] : keys.compactMap { value(item,$0) as? String }
+            let enabled = value(item,kAXEnabledAttribute)
             return .init(role:role,label:labels.first(where:{ !$0.isEmpty }) ?? "",
-                         enabled:value(item,kAXEnabledAttribute) as? Bool)
+                         enabled:preflight ? ConsoleEvidence.flag(enabled) : enabled as? Bool)
         }
+    }
+
+    // The preflight only inspects structure. Only sample() supplies a reader for leaf text.
+    private func paragraphs<Leaf>(_ field: AXUIElement, leaf: (AXUIElement) throws -> Leaf)
+        throws -> [(classes:Set<String>,leaves:[Leaf])] {
         let nodes = try children(field)
         guard nodes.count <= 128 else { throw Report.unknown("正文结构超出检查范围") }
         var remaining = 256
-        let groups = try nodes.map { node -> ComposerSnapshot.Paragraph in
+        return try nodes.map { node in
             guard value(node,kAXRoleAttribute) as? String == "AXGroup" else {
                 throw Report.unknown("编辑器内存在非段落子项或附件")
             }
             let parts = try children(node)
             remaining -= parts.count
             guard remaining >= 0 else { throw Report.unknown("正文子项过多") }
-            let leaves = try parts.map { part -> Data in
-                guard value(part,kAXRoleAttribute) as? String == "AXStaticText",
-                      let content = value(part,kAXValueAttribute) as? String else {
+            let leaves = try parts.map { part -> Leaf in
+                guard value(part,kAXRoleAttribute) as? String == "AXStaticText" else {
                     throw Report.unknown("存在无法核实的正文子项或附件")
                 }
-                return Data(content.utf8)
+                return try leaf(part)
             }
-            return .init(classes:try classes(node),leaves:leaves)
+            return (try classes(node),leaves)
         }
+    }
+
+    func editorPreflight(_ field: AXUIElement, source: String, titleMenuOpen: Bool = false) throws -> EditorPreflight {
+        // Only the known title menu can obscure the input overlay. All AX evidence is still required.
+        func overlay() throws -> CGRect? {
+            if titleMenuOpen { return nil }
+            return try popup(frame(field),source:source)
+        }
+        func signals() throws -> EditorPreflight.Signals {
+            try EditorPreflight.Signals(selection:readSelection(field)) { key in
+                var result: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(field,key as CFString,&result)
+                return (status,result)
+            }
+        }
+        do {
+            guard identity.title == "ChatGPT", let pinned, CFEqual(pinned.field,field), !source.isEmpty else {
+                throw Report.paused("无法确认当前聊天、输入框或输入源")
+            }
+            try verifyWindow(field)
+            let icon = try overlay()
+            let start = try signals()
+            let controls = try composerControls(field,preflight:true)
+            let parts = try paragraphs(field) { part -> Void in
+                guard try children(part).isEmpty else { throw Report.paused("输入区存在未确认子项或附件") }
+            }
+            guard parts.count == 1, let part = parts.first else {
+                throw Report.paused("输入区段落结构尚未核实")
+            }
+            let result = try EditorPreflight(source:source,signals:start,classes:classes(field),
+                                              paragraph:part.classes,leafCount:part.leaves.count,
+                                              controls:controls,icon:icon)
+            guard try signals() == start, try overlay() == icon else {
+                throw Report.paused("预检期间选区、字符数或输入法状态变化")
+            }
+            try verifyWindow(field)
+            return result
+        } catch Report.unknown(let reason) {
+            throw Report.paused(reason)
+        }
+    }
+
+    func sample(_ field: AXUIElement, source: String) throws -> ComposerSnapshot {
+        try verifyWindow(field)
+        let icon = try popup(frame(field),source:source)
+        guard let text = value(field,kAXValueAttribute) as? String else { throw Report.unknown("正文不可读") }
+        let range = try readSelection(field)
+        let controls = try composerControls(field)
+        let parts = try paragraphs(field) { part -> Data in
+            guard let content = value(part,kAXValueAttribute) as? String else {
+                throw Report.unknown("存在无法核实的正文子项或附件")
+            }
+            return Data(content.utf8)
+        }
+        let groups = parts.map { ComposerSnapshot.Paragraph(classes:$0.classes,leaves:$0.leaves) }
         let editorClasses = try classes(field)
         try verifyWindow(field)
         guard let current = value(field,kAXValueAttribute) as? String,
