@@ -50,6 +50,33 @@ final class Controller: ObservableObject {
     }
     private var registeredAccount: Account?
     private var registeredJob: Job?
+    // The two independent reads can fail on different ticks. Remember the
+    // interrupted turn and reset deadline separately until the user pauses.
+    private struct SelectedWatch {
+        var original: Job?
+        var deadline: Date?
+        var unknownResets = Set<Int>()
+        var changed = false
+
+        mutating func observe(_ id: UUID, job: Job?, usage: Usage?) {
+            if let job, let original, !original.matches(job) { changed = true }
+            if let job, original == nil, job.id == id, job.resumable,
+               job.phase == "failed", UUID(uuidString:job.turn) != nil { original = job }
+            guard let usage, usage.attributionIssue == nil else { return }
+            for window in usage.windows where window.used >= 100 {
+                if let due = Policy.resetDeadline([window.reset]) {
+                    unknownResets.remove(window.period)
+                    deadline = max(deadline ?? .distantPast,due)
+                } else {
+                    unknownResets.insert(window.period)
+                }
+            }
+        }
+    }
+    private var selectedWatch = SelectedWatch()
+    var inspectPreview: @Sendable (ResumeWatch, ConsoleGuard) throws -> Report = {
+        try ResumePreview.inspect($0,console:$1)
+    }
     var makeConsole: () -> ConsoleGuard = { ConsoleGuard() }
     var inspectDesktop: @Sendable (Job, String, Usage, ConsoleGuard) throws -> Report = {
         try Preflight.inspect($0, marker:$1, usage:$2, console:$3)
@@ -315,6 +342,7 @@ final class Controller: ObservableObject {
 
     private func startWatch(_ account: Account) {
         bound = account
+        selectedWatch = SelectedWatch()
         enabled = true
         status = "监听已开启，正在检查"
         desktopStatus = "等待检查"
@@ -329,6 +357,7 @@ final class Controller: ObservableObject {
     }
 
     func pause() {
+        selectedWatch = SelectedWatch()
         if let linkTask {
             status = "正在停止核对 · 等待剪贴板检查结束"
             linkTask.cancel()
@@ -395,7 +424,7 @@ final class Controller: ObservableObject {
         // Start a passive watch before RPC. An interrupted watch can veto desktop
         // observations, but never prevents quota or candidate updates.
         let console: ConsoleGuard?
-        if let target, target == registeredID, manual || registeredJob?.resumable == true {
+        if let target, !manual || target == registeredID {
             console = initialConsole ?? makeConsole()
         } else {
             console = nil
@@ -439,7 +468,9 @@ final class Controller: ObservableObject {
             let expected = bound ?? account
             let (page, invalid) = try await Task.detached { () -> (Page, [String]) in
                 var invalid: [String] = []
-                if target == nil, try identity() != expected { throw IdentityMismatch() }
+                if target == nil || (!manual && expected?.keyIssue == nil) {
+                    guard try identity() == expected else { throw IdentityMismatch() }
+                }
                 let result: Page
                 if batch.isEmpty {
                     result = try tasks(target, cursor)
@@ -458,7 +489,9 @@ final class Controller: ObservableObject {
                     }
                     result = (confirmed, cursor)
                 }
-                if target == nil, try identity() != expected { throw IdentityMismatch() }
+                if target == nil || (!manual && expected?.keyIssue == nil) {
+                    guard try identity() == expected else { throw IdentityMismatch() }
+                }
                 return (result, invalid)
             }.value
             guard enabled, !Task.isCancelled else { return fallback }
@@ -507,6 +540,16 @@ final class Controller: ObservableObject {
             scanDue = now.addingTimeInterval(60)
         }
         let result: Report
+        if !manual, let target, epoch == wakeEpoch {
+            selectedWatch.observe(target,job:selectedJob,usage:usage)
+            if let due = selectedWatch.deadline, due > now {
+                quotaDue = selectedWatch.unknownResets.isEmpty ? due : min(due,quotaDue ?? fallback)
+            }
+            if selectedWatch.changed {
+                candidates = []
+                taskStatus = "监听的原中断已变化，请暂停后重新选择"
+            }
+        }
         if let scopeIssue {
             invalidateRegistration()
             result = .unknown(scopeIssue.localizedDescription)
@@ -543,6 +586,7 @@ final class Controller: ObservableObject {
             return .paused("原中断回合已变化或名称、状态不匹配，请重新登记")
         }
         if let issue = usage?.attributionIssue { return .unknown(issue) }
+        if !manual && selectedWatch.changed { return .paused(taskStatus) }
         if !manual && !job.resumable { return .paused(taskStatus) }
         if manual && (job.modelBlocked || !["completed","failed","interrupted"].contains(job.phase)) {
             return .paused("当前回合状态不适合诊断")
@@ -550,6 +594,28 @@ final class Controller: ObservableObject {
         guard let usage else { return .unknown("额度读取失败") }
         guard usage.fresh(at:Date()) else { return .paused("额度快照已过期或时间异常") }
         guard usage.allowed else { return .paused("额度未确认可用 · " + describe(usage)) }
+        if !manual && !selectedWatch.unknownResets.isEmpty {
+            return .paused("原阻塞窗口重置时间不明，请暂停后重新核对")
+        }
+        if !manual, let original = selectedWatch.original {
+            let watch: ResumeWatch
+            do {
+                watch = try ResumeWatch(id:id,initial:.init(usage:usage,job:original),
+                                        notBefore:selectedWatch.deadline)
+                try watch.verify(.init(usage:usage,job:job))
+            }
+            catch { return .paused("等待重置后 60 秒的新额度读数") }
+            if registeredJob == nil {
+                guard let console else { return .unknown("缺少当前会话检查") }
+                let inspect = inspectPreview
+                let worker = Task.detached { try inspect(watch,console) }
+                do {
+                    return try await withTaskCancellationHandler(operation:{ try await worker.value },
+                                                                 onCancel:{ worker.cancel() })
+                } catch let report as Report { return report }
+                catch { return .paused("无法再次确认原聊天、账号或额度") }
+            }
+        }
         guard registeredJob != nil, registeredID == id, registeredAccount == usage.account else { return .paused("请先登记指定聊天的完整标记") }
         guard let console else { return .unknown("缺少当前会话检查") }
         let tasks = readTasks, identity = readIdentity, probe = inspectDesktop, text = marker

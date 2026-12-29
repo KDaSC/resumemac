@@ -41,6 +41,46 @@ final class TransportTests: XCTestCase {
         XCTAssertFalse(u.allowed)
         XCTAssertEqual(u.exhausted.first!,Date(timeIntervalSince1970:1700040000))
     }
+    func testQuotaClockUsesRequestStartEvenIfReplyCrossesDeadline() throws {
+        let exe = try fixture(Self.server("""
+            if m == 'account/read': r['result']={'account':{'type':'chatgpt','email':'test@example.invalid'}}
+            if m == 'account/rateLimits/read':
+                before_reply = time.time()
+                time.sleep(.03)
+                r['result']={'rateLimits':{'primary':{'windowDurationMins':300,'usedPercent':2},
+                                         'secondary':{'windowDurationMins':10080,'usedPercent':5}}}
+            if m == 'fixture/boundary': r['result']={'time':before_reply}
+        """))
+        let rpc = try RPC(binary:exe,timeout:2)
+        let sample = try rpc.usage()
+        let during = try XCTUnwrap(rpc.call("fixture/boundary")["time"] as? Double)
+        XCTAssertLessThanOrEqual(sample.sampledAt.timeIntervalSince1970,during)
+    }
+
+    func testMalformedQuotaCannotBridgeNumbersBooleansOrIgnoreBrokenBuckets() throws {
+        let exe = try fixture(Self.server("""
+            if m == 'account/read': r['result']={'account':{'type':'chatgpt','email':'test@example.invalid'}}
+            if m == 'account/rateLimits/read':
+                account_calls+=1
+                b={'primary':{'windowDurationMins':300,'usedPercent':3},
+                   'secondary':{'windowDurationMins':10080,'usedPercent':8}}
+                q={'ordinaryUsageAllowed':True,'rateLimits':b}
+                if account_calls==1: q['ordinaryUsageAllowed']=1
+                if account_calls==2: b['primary']['usedPercent']=False
+                if account_calls==3: q['rateLimitsByLimitId']={'codex':b,'other':False}
+                if account_calls==4: q['rateLimitsByLimitId']={'codex':b,'other':{'primary':False}}
+                if account_calls==5: b['secondary'].update(usedPercent=100,resetsAt=True)
+                r['result']=q
+        """))
+        let rpc = try RPC(binary:exe,timeout:2)
+        XCTAssertNil(try rpc.usage().ordinaryUsageAllowed)
+        XCTAssertThrowsError(try rpc.usage())
+        XCTAssertThrowsError(try rpc.usage())
+        XCTAssertFalse(try rpc.usage().allowed)
+        XCTAssertNil(try rpc.usage().windows[1].reset)
+        XCTAssertTrue(try rpc.usage().allowed)
+    }
+
     func testTimeoutIncludesMethodAndDoesNotHang() throws {
         let exe = try fixture(Self.server("""
             if m == 'thread/list': continue

@@ -16,6 +16,7 @@ enum Fixture {
     // A private stdio peer for the unmodified CodexWire RPC client.
     static func server() throws {
         var reads = 0
+        let reset = ProcessInfo.processInfo.environment["FIXTURE_RESET"].flatMap(Double.init)
         while let line = readLine() {
             guard let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let method = packet["method"] as? String else { exit(2) }
@@ -26,19 +27,41 @@ enum Fixture {
             case "account/read":
                 result = ["userId":user, "workspaceRouting":["chatgptAccountId":workspace], "account":["type":"chatgpt", "email":user]]
             case "account/rateLimits/read":
-                result = ["accountId":workspace,"ordinaryUsageAllowed":true, "rateLimits":[
-                    "primary":["windowDurationMins":300,"usedPercent":12],
-                    "secondary":["windowDurationMins":10080,"usedPercent":34]]]
+                let latest = reset ?? Date().timeIntervalSince1970 + 300
+                let now = Date().timeIntervalSince1970
+                let weekBlocked = reset != nil && now < latest
+                let shortBlocked = reset != nil && now < latest - 1
+                result = ["accountId":workspace,"ordinaryUsageAllowed":!weekBlocked, "rateLimits":[
+                    "primary":["windowDurationMins":300,"usedPercent":shortBlocked ? 100 : 12,"resetsAt":latest - 1],
+                    "secondary":["windowDurationMins":10080,"usedPercent":weekBlocked ? 100 : 34,"resetsAt":latest]]]
+            case "thread/list":
+                guard let p = packet["params"] as? [String:Any], p["currentAccountOnly"] as? Bool == true,
+                      p["archived"] as? Bool == false, p["useStateDbOnly"] as? Bool == true,
+                      p["includedThreadIds"] as? [String] == [task.uuidString.lowercased()] else { exit(4) }
+                result = ["data":[["id":task.uuidString,"source":"desktop","status":["type":"idle"]]]]
             case "thread/read":
+                guard let p = packet["params"] as? [String:Any],
+                      p["threadId"] as? String == task.uuidString.lowercased(),
+                      p["includeTurns"] as? Bool == false else { exit(4) }
                 reads += 1
-                let old: [String: Any] = ["id":turn.uuidString,"status":"failed",
+                result = ["thread":["id":task.uuidString,"source":"desktop","status":["type":"notLoaded"],"turns":[]]]
+            case "thread/turns/list" where ProcessInfo.processInfo.environment["MOCK_RECEIPT_DIR"] == nil:
+                guard let p = packet["params"] as? [String:Any],
+                      p["threadId"] as? String == task.uuidString.lowercased(),
+                      p["itemsView"] as? String == "notLoaded", p["sortDirection"] as? String == "desc",
+                      p["limit"] as? Int == 2 else { exit(4) }
+                let old: [String: Any] = ["id":turn.uuidString,"status":"failed","itemsView":"notLoaded","items":[],
                     "error":["codexErrorInfo":"usageLimitExceeded"]]
                 var turns = [old]
-                if reads > 1 && ProcessInfo.processInfo.environment["FIXTURE_ADVANCED"] == "yes" {
-                    turns.append(["id":UUID().uuidString,"status":"completed"])
+                if reads > 2 && ProcessInfo.processInfo.environment["FIXTURE_ADVANCED"] == "yes" {
+                    turns.insert(["id":UUID().uuidString,"status":"completed","itemsView":"notLoaded","items":[]],at:0)
                 }
-                guard try MockEvent.append(to:&turns) else { continue }
-                result = ["thread":["id":task.uuidString,"status":["type":"idle"],"turns":turns]]
+                result = ["data":turns,"itemsRevision":"snapshot","nextCursor":NSNull()]
+            case "thread/turns/list", "thread/items/list":
+                guard let p = packet["params"] as? [String:Any],
+                      p["threadId"] as? String == task.uuidString.lowercased(),
+                      let page = try MockEvent.readPage(method,params:p) else { continue }
+                result = page
             default: exit(3)
             }
             let data = try JSONSerialization.data(withJSONObject: ["id":packet["id"]!, "result":result])
@@ -78,6 +101,7 @@ enum Fixture {
         self.mode = mode
         super.init()
         window.title = title
+        window.setAccessibilityIdentifier(Fixture.task.uuidString)
         editor.isRichText = false
         editor.setAccessibilityIdentifier("composer")
         editor.string = mode == "empty" ? "" : mode == "spaces" ? " \n " : Fixture.draft
@@ -99,24 +123,50 @@ enum Fixture {
         window.center()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(editor)
+        if mode == "marked" {
+            editor.setMarkedText("a", selectedRange:NSRange(location:1,length:0),
+                                 replacementRange:NSRange(location:0,length:0))
+            precondition(editor.hasMarkedText())
+        }
+        if mode == "attachment" {
+            editor.isRichText = true
+            editor.textStorage?.append(NSAttributedString(attachment:NSTextAttachment()))
+            precondition(editor.textStorage?.containsAttachments == true)
+        }
         NSApp.activate(ignoringOtherApps:true)
     }
     @objc func update() { send.isHidden = editor.string.isEmpty }
     @objc func change() {
         switch mode {
         case "focus": window.makeFirstResponder(nil)
+        case "focusRoundTrip":
+            window.makeFirstResponder(nil)
+            DispatchQueue.main.asyncAfter(deadline:.now() + .milliseconds(240)) { [self] in
+                window.makeFirstResponder(editor)
+            }
         case "window": window.title = "其他聊天"
+        case "sameTitle": window.setAccessibilityIdentifier(UUID().uuidString)
         default: editor.string += "已修改"; editor.revision += 1
         }
     }
     @objc func clicked() {
         clicks += 1
+        // The fixture owns this callback. A remote AX observer has no comparable
+        // transaction with the real client. Make this residual race observable.
+        if mode == "lateSwitch" { window.setAccessibilityIdentifier(UUID().uuidString) }
+        let receiver = UUID(uuidString:window.accessibilityIdentifier())
         let exact = editor.string.utf8.elementsEqual((mode == "empty" ? "继续" : Fixture.draft).utf8)
         let row = try? SubmissionJournal(directory:directory).read(Fixture.binding)
         let armed = row?.stage == .invocationPossible
-        if armed, let row, mode == "receipt" {
-            let event = MockEvent(binding:row.binding, request:row.token, successor:UUID(), clicks:clicks)
+        if armed, exact, let row, ["receipt","empty","lateSwitch"].contains(mode) {
+            let event = MockEvent(binding:row.binding, request:row.token, successor:UUID(), clientID:UUID(),
+                                  receivingTask:receiver,clicks:clicks, wasEmpty:mode == "empty")
             try? JSONEncoder().encode(event).write(to:MockEvent.url(directory), options:.atomic)
+        }
+        if mode == "lateSwitch" {
+            window.setAccessibilityIdentifier(Fixture.task.uuidString)
+            window.title = "lateSwitch=true clicks=\(clicks) targetMatches=\(receiver == Fixture.task)"
+            return
         }
         let untouched = mode == "empty" || editor.revision == 0
         window.title = "armed=\(armed) untouched=\(untouched) clicks=\(clicks) exact=\(exact)"

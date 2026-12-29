@@ -6,18 +6,37 @@ struct WindowIdentity {
     let name: String
     let title: String
     private let webTitleRequired: Bool
+    let diagnosticBuild: String?
 
     init(name: String, title: String?, readOnly: Bool,
-         bundleID: String?, path: String?, build: String?) throws {
+         bundleID: String?, path: String?, build: String?,
+         diagnostic49173: Bool = false) throws {
         guard let title, !name.isEmpty else { throw Report.unknown("窗口或聊天标题不可读") }
+        guard !diagnostic49173 || readOnly else { throw Report.paused("诊断模式仅支持只读") }
         self.name = name
         self.title = title
         webTitleRequired = title == "ChatGPT"
         if webTitleRequired {
-            guard readOnly, bundleID == "com.openai.codex", path == "/Applications/ChatGPT.app",
-                  build == "48034" else { throw Report.paused("无法核对当前版本的通用窗口标题") }
-        } else if !title.utf8.elementsEqual(name.utf8) {
-            throw Report.paused("窗口标题不匹配")
+            guard readOnly, bundleID == "com.openai.codex", path == "/Applications/ChatGPT.app" else {
+                throw Report.paused("无法核对当前版本的通用窗口标题")
+            }
+            if build == "49173" {
+                guard diagnostic49173 else {
+                    throw Report.paused("无法核对当前版本的通用窗口标题")
+                }
+                diagnosticBuild = "49173"
+            } else {
+                guard build == "48034" else {
+                    throw Report.paused("无法核对当前版本的通用窗口标题")
+                }
+                diagnosticBuild = nil
+            }
+        } else {
+            // 49173 is only eligible for the generic-title read-only diagnostic.
+            guard build != "49173", title.utf8.elementsEqual(name.utf8) else {
+                throw Report.paused("窗口标题不匹配")
+            }
+            diagnosticBuild = nil
         }
     }
 

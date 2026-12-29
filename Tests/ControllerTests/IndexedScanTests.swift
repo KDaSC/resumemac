@@ -16,6 +16,7 @@ final class IndexedScanTests: XCTestCase {
         import json,sys
         ids=['aaaaaaa%d-1111-4111-8111-111111111111'%i for i in range(10)]
         reads=[]
+        headers=[]
         lists=0
         def row(i):
             t={'id':ids[i],'source':'vscode','threadSource':'agent_created_thread',
@@ -53,16 +54,24 @@ final class IndexedScanTests: XCTestCase {
                     assert p['limit'] in (20,25)
                     result={'data':[row(i) for i in [2,5,1,3,4,6]],'nextCursor':'second'}
             elif method=='thread/read':
-                assert p['includeTurns'] is True
                 i=ids.index(p['threadId']); reads.append(i)
                 t=row(i)
                 if i==5: t['source']={'subAgent':'compact'}
                 t['turns']=[{'id':'failure','status':'failed','error':{
                      'codexErrorInfo':'usageLimitExceeded','message':'private-error'}}]
                 if i==2: t['turns'].append({'id':'later','status':'interrupted','error':None})
+                if not p['includeTurns']: t['turns']=[]
                 result={'thread':t}
+            elif method=='thread/turns/list':
+                assert p['itemsView']=='notLoaded' and p['sortDirection']=='desc' and p['limit']==2
+                i=ids.index(p['threadId']); headers.append(i)
+                head={'id':ids[0],'itemsView':'notLoaded','items':[],'status':'failed',
+                      'error':{'codexErrorInfo':'usageLimitExceeded'}}
+                data=[head]
+                if i==2: data.insert(0,dict(head,id=ids[1],status='interrupted',error=None))
+                result={'data':data,'itemsRevision':None if i==6 else 'snapshot'}
             elif method=='fixture/counts':
-                result={'reads':reads,'lists':lists}
+                result={'reads':reads,'headers':headers,'lists':lists}
             else: assert method=='initialize'
             print(json.dumps({'id':q['id'],'result':result}),flush=True)
         """.write(to:file, atomically:true, encoding:.utf8)
@@ -99,6 +108,14 @@ final class IndexedScanTests: XCTestCase {
         XCTAssertEqual(third.jobs.map(\.id), [id(7)])
         XCTAssertNil(third.nextCursor)
         XCTAssertEqual(try rpc.call("fixture/counts")["reads"] as? [Int], [2,5,1,6,7])
+    }
+
+    func testSelectedJobUsesBoundedHeadersAndNeverFallsBackToOldFailure() throws {
+        let rpc = try fixture()
+        XCTAssertTrue(try rpc.selectedJob(id(1)).resumable)
+        XCTAssertFalse(try rpc.selectedJob(id(2)).resumable)
+        XCTAssertThrowsError(try rpc.selectedJob(id(6)))
+        XCTAssertEqual(try rpc.call("fixture/counts")["headers"] as? [Int],[1,2,6])
     }
 
     func testScopedMissMismatchAndSubagentsNeverReadDetail() throws {

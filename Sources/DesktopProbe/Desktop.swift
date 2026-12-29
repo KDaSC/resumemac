@@ -63,8 +63,10 @@ final class Desktop {
     private let allowSystemCursor: Bool
     private var pinned: WindowControls?
 
-    init(_ binding: Binding, name: String, console: ConsoleGuard = ConsoleGuard(), readOnly: Bool = false) throws {
+    init(_ binding: Binding, name: String, console: ConsoleGuard = ConsoleGuard(),
+         readOnly: Bool = false, diagnostic49173: Bool = false) throws {
         self.console = console
+        guard !diagnostic49173 || readOnly else { throw Report.paused("诊断模式仅支持只读") }
         guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
             throw Report.unknown("现有权限不足，未请求授权")
         }
@@ -85,9 +87,12 @@ final class Desktop {
         let build = bundle?.object(forInfoDictionaryKey:"CFBundleVersion") as? String
         identity = try WindowIdentity(name:name, title:value(window,kAXTitleAttribute) as? String,
                                       readOnly:readOnly, bundleID:front.bundleIdentifier,
-                                      path:front.bundleURL?.path, build:build)
+                                      path:front.bundleURL?.path, build:build,
+                                      diagnostic49173:diagnostic49173)
         allowSystemCursor = readOnly && build == "48034" && identity.title == "ChatGPT"
     }
+
+    var diagnosticBuild: String? { identity.diagnosticBuild }
 
     private func verifyWindow(_ field: AXUIElement? = nil) throws {
         try Task.checkCancellation()
@@ -96,14 +101,14 @@ final class Desktop {
             throw Report.paused("前台进程已变化")
         }
         guard Activity.idleSeconds > 8 else { throw Report.paused("预检期间检测到用户活动") }
-        guard let front = value(app,kAXFrontmostAttribute) as? Bool else { throw Report.unknown("AXFrontmost 不可读") }
+        guard let front = ConsoleEvidence.flag(value(app,kAXFrontmostAttribute)) else { throw Report.unknown("AXFrontmost 不可读") }
         guard front else { throw Report.paused("应用失去前台") }
         guard try CFEqual(window,element(app,kAXFocusedWindowAttribute)) else { throw Report.paused("焦点窗口已切换") }
         guard let title = value(window,kAXTitleAttribute) as? String else { throw Report.unknown("窗口标题不可读") }
         guard title.utf8.elementsEqual(identity.title.utf8) else { throw Report.paused("窗口标题不匹配") }
         if let field {
             try Probe.requireFocus(CFEqual(field,element(app,kAXFocusedUIElementAttribute)))
-            guard let focused = value(field,kAXFocusedAttribute) as? Bool else { throw Report.unknown("输入区 AXFocused 不可读") }
+            guard let focused = ConsoleEvidence.flag(value(field,kAXFocusedAttribute)) else { throw Report.unknown("输入区 AXFocused 不可读") }
             try Probe.requireFocus(focused)
             guard try CFEqual(window,element(field,kAXWindowAttribute)) else { throw Report.paused("输入区 AXWindow 不匹配") }
         }
@@ -117,11 +122,19 @@ final class Desktop {
 
     func editor() throws -> AXUIElement? { try checkedControls()?.field }
 
-    // Only the first empty shell is retryable. Later samples must retain all three elements.
     func checkedControls() throws -> WindowControls? {
+        guard let controls = try visibleControls() else { return nil }
+        try verifyWindow(controls.field)
+        return controls
+    }
+
+    // Metadata diagnostics may inspect advertised capabilities without editor
+    // focus. Keep the stronger focus check in every actual editor path.
+    func visibleControls() throws -> WindowControls? {
         try verifyWindow()
         let bounds = try frame(window)
         var pending = [window], headers = [AXUIElement](), fields = [AXUIElement](), pages = [AXUIElement]()
+        var textAreas = 0, textFields = 0
         var count = 0
         while let item = pending.popLast() {
             count += 1
@@ -133,14 +146,42 @@ final class Desktop {
             if role == "AXPopUpButton", let rect = try? frame(item), Probe.header(rect,window:bounds) {
                 headers.append(item)
             }
-            if ["AXTextArea","AXTextField"].contains(role) { fields.append(item); continue }
+            if ["AXTextArea","AXTextField"].contains(role) {
+                fields.append(item)
+                if role == "AXTextArea" { textAreas += 1 } else { textFields += 1 }
+                continue
+            }
             if role != "AXStaticText" { pending.append(contentsOf:try children(item)) }
         }
         try verifyWindow()
         if pinned == nil && pages.isEmpty && fields.isEmpty && headers.isEmpty { return nil }
-        guard fields.count == 1, let field = fields.first,
-              value(field,kAXRoleAttribute) as? String == "AXTextArea",
-              bounds.contains(try frame(field)) else { throw Report.unknown("无法确认唯一的窗口内输入区") }
+        let field: AXUIElement
+        if identity.diagnosticBuild == "49173" {
+            let single = fields.count == 1 ? fields.first : nil
+            let role = single.flatMap { value($0,kAXRoleAttribute) as? String }
+            let contained = single.flatMap { item in
+                (try? frame(item)).map { bounds.contains($0) }
+            }
+            guard let unique = single, role == "AXTextArea", contained == true else {
+                let failure = try Self.fieldFailure(
+                    textAreaCount:textAreas, textFieldCount:textFields, uniqueRole:role,
+                    boundsContains:contained, diagnosticBuild:identity.diagnosticBuild,
+                    verifyHeader:{
+                        _ = try identity.headerIndex(
+                            pages:pages.map { value($0,kAXTitleAttribute) as? String },
+                            headers:headers.map { value($0,kAXTitleAttribute) as? String ?? "" })
+                    })
+                throw failure
+            }
+            field = unique
+        } else {
+            guard fields.count == 1, let unique = fields.first,
+                  value(unique,kAXRoleAttribute) as? String == "AXTextArea",
+                  bounds.contains(try frame(unique)) else {
+                throw Report.unknown("无法确认唯一的窗口内输入区")
+            }
+            field = unique
+        }
         let index = try identity.headerIndex(pages:pages.map { value($0,kAXTitleAttribute) as? String },
                                              headers:headers.map { value($0,kAXTitleAttribute) as? String ?? "" })
         let controls = WindowControls(header:headers[index],webArea:pages[0],field:field)
@@ -148,9 +189,38 @@ final class Desktop {
         try identity.checkParents(header:controls.header,field:field,web:controls.webArea,
                                   parent:{ try element($0,kAXParentAttribute) },
                                   role:{ value($0,kAXRoleAttribute) as? String },equal:{ CFEqual($0,$1) })
-        try verifyWindow(field)
+        guard try CFEqual(window,element(field,kAXWindowAttribute)) else { throw Report.paused("输入区窗口不匹配") }
         pinned = controls
         return controls
+    }
+
+    static func fieldFailure(textAreaCount: Int, textFieldCount: Int, uniqueRole: String?,
+                             boundsContains: Bool?, diagnosticBuild: String?,
+                             verifyHeader: () throws -> Void) rethrows -> Report {
+        guard diagnosticBuild == "49173" else {
+            return .unknown("无法确认唯一的窗口内输入区")
+        }
+        try verifyHeader()
+        let total = textAreaCount + textFieldCount
+        let issue: String
+        if total == 0 {
+            issue = "none"
+        } else if total > 1 {
+            issue = "multiple"
+        } else if uniqueRole != "AXTextArea" {
+            issue = "nonTextArea"
+        } else {
+            issue = "sizeOrPosition"
+        }
+        var details = ["inputFieldIssue=\(issue)",
+                       "axTextAreaCount=\(textAreaCount)",
+                       "axTextFieldCount=\(textFieldCount)"]
+        if total == 1 {
+            let contained = boundsContains.map { $0 ? "true" : "false" } ?? "unknown"
+            details.append("boundsContains=\(contained)")
+        }
+        details += ["readOnly=true", "dispatch=false"]
+        return .unknown("无法确认唯一的窗口内输入区 " + details.joined(separator:" "))
     }
 
     private func children(_ node: AXUIElement) throws -> [AXUIElement] {
@@ -208,9 +278,10 @@ final class Desktop {
             let (status,result) = read(key)
             return status == .success ? result : nil
         }
-        // WindowIdentity accepts this generic title only for the official read-only build 48034.
+        // Only the verified official read-only build 48034 may use this spacer.
+        // The unverified diagnostic build must not read it.
         var size = CGSize.zero
-        guard identity.title == "ChatGPT",
+        guard identity.diagnosticBuild == nil, identity.title == "ChatGPT",
               attribute(kAXRoleAttribute) as? String == "AXGroup",
               attribute(kAXSubroleAttribute) as? String == "AXEmptyGroup",
               attribute("AXDOMClassList") as? [String] == ["z-20"],
@@ -227,6 +298,15 @@ final class Desktop {
             throw Report.unknown("输入区额外控件未确认或存在附件")
         }
         return .init(role:"AXGroup",label:"",enabled:true,verifiedReadOnlySpacer:true)
+    }
+
+    func composerBoundary(_ field: AXUIElement) throws -> ComposerBoundary<AXUIElement> {
+        guard identity.title == "ChatGPT", let pinned, CFEqual(pinned.field,field) else {
+            throw Report.paused("无法绑定当前版本的输入区")
+        }
+        return try ComposerBoundary(field:field,parent:{ try element($0,kAXParentAttribute) },
+                                    role:{ value($0,kAXRoleAttribute) as? String },
+                                    classes:classes,children:children,equal:{ CFEqual($0,$1) })
     }
 
     private func composerControls(_ field: AXUIElement, preflight: Bool = false) throws -> [ComposerSnapshot.Control] {
@@ -282,7 +362,13 @@ final class Desktop {
         }
     }
 
-    func editorPreflight(_ field: AXUIElement, source: String, titleMenuOpen: Bool = false) throws -> EditorPreflight {
+    static func allowsMultipleParagraphs(requested: Bool, titleMenuOpen: Bool) -> Bool {
+        requested && !titleMenuOpen
+    }
+
+    func editorPreflight(_ field: AXUIElement, source: String,
+                         allowMultipleParagraphs: Bool = false,
+                         titleMenuOpen: Bool = false) throws -> EditorPreflight {
         // Only the known title menu can obscure the input overlay. All AX evidence is still required.
         func overlay() throws -> CGRect? {
             if titleMenuOpen { return nil }
@@ -306,12 +392,12 @@ final class Desktop {
             let parts = try paragraphs(field) { part -> Void in
                 guard try children(part).isEmpty else { throw Report.paused("输入区存在未确认子项或附件") }
             }
-            guard parts.count == 1, let part = parts.first else {
-                throw Report.paused("输入区段落结构尚未核实")
-            }
             let result = try EditorPreflight(source:source,signals:start,classes:classes(field),
-                                              paragraph:part.classes,leafCount:part.leaves.count,
-                                              controls:controls,icon:icon)
+                                              paragraphs:parts.map { $0.classes },
+                                              leafCounts:parts.map { $0.leaves.count },
+                                              controls:controls,icon:icon,
+                                              allowsMultipleParagraphs:Self.allowsMultipleParagraphs(
+                                                  requested:allowMultipleParagraphs,titleMenuOpen:titleMenuOpen))
             guard try signals() == start, try overlay() == icon else {
                 throw Report.paused("预检期间选区、字符数或输入法状态变化")
             }

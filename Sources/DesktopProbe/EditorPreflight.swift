@@ -1,11 +1,17 @@
 import AppKit
 
-// Non-text evidence for the manual link diagnostic only. No positive evidence of idle editing.
+// Non-text evidence for passive observation and the manual link diagnostic.
 struct EditorPreflight: Equatable {
+    enum Structure: String, Equatable {
+        case single
+        case multiple
+    }
+
     struct Signals: Equatable {
         let selection: NSRange
         let count: Int
         private let present: Set<String>
+        var explicitNoMark: Bool { !present.isDisjoint(with: ["AXMarkedTextRange","AXMarkedRange"]) }
 
         init(selection: NSRange, read: (String) -> (AXError,CFTypeRef?)) throws {
             var available = Set<String>()
@@ -60,14 +66,24 @@ struct EditorPreflight: Equatable {
 
     private let source: String
     private let signals: Signals
+    var explicitNoMark: Bool { signals.explicitNoMark }
     private let classes: Set<String>
-    private let paragraph: Set<String>
-    private let leafCount: Int
+    private let paragraphs: [Set<String>]
+    private let leafCounts: [Int]
     private let controls: [ComposerSnapshot.Control]
     private var icon: CGRect?
+    var structure: Structure { paragraphs.count == 1 ? .single : .multiple }
 
     init(source: String, signals: Signals, classes: Set<String>, paragraph: Set<String>,
          leafCount: Int, controls: [ComposerSnapshot.Control], icon: CGRect?) throws {
+        try self.init(source:source,signals:signals,classes:classes,paragraphs:[paragraph],
+                      leafCounts:[leafCount],controls:controls,icon:icon)
+    }
+
+    init(source: String, signals: Signals, classes: Set<String>,
+         paragraphs: [Set<String>], leafCounts: [Int],
+         controls: [ComposerSnapshot.Control], icon: CGRect?,
+         allowsMultipleParagraphs: Bool = false) throws {
         guard !source.isEmpty, classes.isSuperset(of:["ProseMirror","ProseMirror-focused"]) else {
             throw Report.paused("无法确认输入源或编辑器焦点")
         }
@@ -83,17 +99,39 @@ struct EditorPreflight: Equatable {
               c[5].label == "听写" else {
             throw Report.paused("输入区控件结构异常或存在未确认附件")
         }
+        guard paragraphs.count == leafCounts.count, (1...128).contains(paragraphs.count),
+              leafCounts.allSatisfy({ $0 >= 0 }) else {
+            throw Report.paused("输入区段落结构异常")
+        }
+        var totalLeaves = 0
+        for leafCount in leafCounts {
+            let (sum, overflow) = totalLeaves.addingReportingOverflow(leafCount)
+            guard !overflow, sum <= 256 else { throw Report.paused("输入区段落结构超出检查范围") }
+            totalLeaves = sum
+        }
         let hints: Set<String> = ["placeholder","before:composer-placeholder"]
-        let empty = leafCount == 0 && signals.count == 1 && signals.selection.location == 0 &&
-            paragraph.isSuperset(of:hints) && c[6].label == "开启语音聊天"
-        let draft = leafCount > 0 && leafCount <= signals.count && paragraph.isDisjoint(with:hints) &&
-            c[6].label == "发送"
-        guard empty || draft else { throw Report.paused("输入区占位、文字结构或按钮不一致") }
+        if paragraphs.count == 1 {
+            let paragraph = paragraphs[0], leafCount = leafCounts[0]
+            let empty = leafCount == 0 && signals.count == 1 && signals.selection.location == 0 &&
+                paragraph.isSuperset(of:hints) && c[6].label == "开启语音聊天"
+            let draft = leafCount > 0 && leafCount <= signals.count &&
+                paragraph.isDisjoint(with:hints) && c[6].label == "发送"
+            guard empty || draft else { throw Report.paused("输入区占位、文字结构或按钮不一致") }
+        } else {
+            guard allowsMultipleParagraphs else {
+                throw Report.paused("输入区段落结构尚未核实")
+            }
+            // Multi-paragraph evidence proves layout consistency only.
+            guard c[6].label == "发送", paragraphs.allSatisfy({ $0.isDisjoint(with:hints) }),
+                  leafCounts.contains(where:{ $0 > 0 }), totalLeaves <= signals.count else {
+                throw Report.paused("多段占位、文字结构或按钮不一致")
+            }
+        }
         self.source = source
         self.signals = signals
         self.classes = classes
-        self.paragraph = paragraph
-        self.leafCount = leafCount
+        self.paragraphs = paragraphs
+        self.leafCounts = leafCounts
         self.controls = controls
         self.icon = icon
     }
@@ -106,9 +144,11 @@ struct EditorPreflight: Equatable {
 
     // Only compare metadata shared with the post-link sample. Its text still needs full classification.
     func matches(_ sample: ComposerSnapshot) -> Bool {
-        sample.selection == signals.selection && sample.text.utf16.count == signals.count &&
-        sample.classes == classes && sample.groups.count == 1 && sample.groups[0].classes == paragraph &&
-        sample.groups[0].leaves.count == leafCount && sample.icon == icon &&
+        guard paragraphs.count == 1 else { return false }
+        return sample.selection == signals.selection && sample.text.utf16.count == signals.count &&
+        sample.classes == classes && sample.groups.count == 1 &&
+        sample.groups[0].classes == paragraphs[0] &&
+        sample.groups[0].leaves.count == leafCounts[0] && sample.icon == icon &&
         sample.controls.first?.role == "AXTextArea" && sample.controls.first?.enabled == true &&
         sample.controls.dropFirst() == controls.dropFirst()
     }

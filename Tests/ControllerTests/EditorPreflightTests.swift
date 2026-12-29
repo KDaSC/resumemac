@@ -3,6 +3,8 @@ import XCTest
 @testable import DesktopProbe
 
 final class EditorPreflightTests: XCTestCase {
+    private let hints: Set<String> = ["placeholder","before:composer-placeholder"]
+
     private func sample(_ text: String = "\n") -> ComposerSnapshot {
         let empty = text == "\n"
         let pairs = [("AXTextArea",""),("AXButton","添加文件等内容"),("AXPopUpButton","模式"),
@@ -34,6 +36,47 @@ final class EditorPreflightTests: XCTestCase {
     private func range(_ location: Int, _ length: Int) -> AXValue {
         var r = CFRange(location:location,length:length)
         return AXValueCreate(.cfRange,&r)!
+    }
+
+    private func controls(_ button: String = "发送") -> [ComposerSnapshot.Control] {
+        let roles = ["AXTextArea","AXButton","AXPopUpButton","AXImage","AXPopUpButton","AXButton","AXButton"]
+        let labels = ["","添加文件等内容","模式","上下文用量：5%","模型","听写",button]
+        return zip(roles,labels).map { .init(role:$0,label:$1,enabled:true) }
+    }
+
+    private func makePreflight(paragraphs: [Set<String>], leaves: [Int],
+                               characters: Int? = nil, selectionLocation: Int? = nil,
+                               button: String = "发送",
+                               allowMultiple: Bool? = true) throws -> EditorPreflight {
+        let count = characters ?? max(leaves.reduce(0,+),1)
+        let selection = NSRange(location:selectionLocation ?? count,length:0)
+        let signals = try EditorPreflight.Signals(selection:selection) { key in
+            switch key {
+            case "AXNumberOfCharacters": return (.success,NSNumber(value:count))
+            case "AXSelectedTextRanges": return (.success,[self.range(selection.location,0)] as NSArray)
+            case "AXElementBusy": return (.success,kCFBooleanFalse)
+            default: return (.attributeUnsupported,nil)
+            }
+        }
+        let controls = self.controls(button)
+        if let allowMultiple {
+            return try .init(source:"test",signals:signals,
+                             classes:["ProseMirror","ProseMirror-focused"],
+                             paragraphs:paragraphs,leafCounts:leaves,controls:controls,icon:nil,
+                             allowsMultipleParagraphs:allowMultiple)
+        }
+        return try .init(source:"test",signals:signals,
+                         classes:["ProseMirror","ProseMirror-focused"],
+                         paragraphs:paragraphs,leafCounts:leaves,controls:controls,icon:nil)
+    }
+
+    private func assertPaused(_ expression: @autoclosure () throws -> EditorPreflight,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try expression(), file:file, line:line) { error in
+            guard case .paused = error as? Report else {
+                return XCTFail("应暂停",file:file,line:line)
+            }
+        }
     }
 
     func testEmptyAndStableDraftMatchOnlySharedMetadata() throws {
@@ -109,5 +152,82 @@ final class EditorPreflightTests: XCTestCase {
         a = sample("a")
         a.controls[6] = .init(role:"AXButton",label:"发送",enabled:false)
         XCTAssertThrowsError(try preflight(a))
+    }
+
+    func testMultipleParagraphsKeepEmptyOrderAndStylesInSnapshot() throws {
+        let text: Set<String> = ["paragraph"]
+        let strong: Set<String> = ["paragraph","strong"]
+        let middle = try makePreflight(paragraphs:[text,[],text],leaves:[2,0,1],characters:5)
+        XCTAssertEqual(middle.structure,.multiple)
+        XCTAssertEqual(middle,try makePreflight(paragraphs:[text,[],text],leaves:[2,0,1],characters:5))
+        XCTAssertNoThrow(try makePreflight(paragraphs:[[],text],leaves:[0,2],characters:3))
+        XCTAssertNoThrow(try makePreflight(paragraphs:[text,[]],leaves:[2,0],characters:3))
+        let consecutive = try makePreflight(paragraphs:[text,[],[],text],leaves:[2,0,0,1],characters:6)
+        XCTAssertNotEqual(middle,consecutive)
+        let ordered = try makePreflight(paragraphs:[text,text],leaves:[1,3],characters:5)
+        let swapped = try makePreflight(paragraphs:[text,text],leaves:[3,1],characters:5)
+        XCTAssertNotEqual(ordered,swapped)
+        let restyled = try makePreflight(paragraphs:[text,strong],leaves:[1,3],characters:5)
+        XCTAssertNotEqual(ordered,restyled)
+        let swappedStyles = try makePreflight(paragraphs:[strong,text],leaves:[1,3],characters:5)
+        XCTAssertNotEqual(restyled,swappedStyles)
+    }
+
+    func testMultipleParagraphsRejectPlaceholderAllEmptyAndInconsistentStates() throws {
+        let text: Set<String> = ["paragraph"]
+        assertPaused(try makePreflight(paragraphs:[text,hints],leaves:[2,1],characters:4))
+        assertPaused(try makePreflight(paragraphs:[hints,text],leaves:[0,2],characters:3))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[0,0],characters:2))
+        assertPaused(try makePreflight(paragraphs:[text,[],text],leaves:[0,0,0],characters:3))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[2,0],characters:3,
+                                       button:"开启语音聊天"))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[2,2],characters:3))
+    }
+
+    func testMultipleParagraphBoundsRejectNegativeOverflowAndExcess() throws {
+        let text: Set<String> = ["paragraph"]
+        assertPaused(try makePreflight(paragraphs:[],leaves:[],characters:1))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[1],characters:2))
+        assertPaused(try makePreflight(paragraphs:Array(repeating:text,count:129),
+                                       leaves:Array(repeating:1,count:129),characters:200))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[-1,1],characters:3))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[Int.max,1],characters:3))
+        assertPaused(try makePreflight(paragraphs:[text,text],leaves:[200,57],characters:300))
+        XCTAssertNoThrow(try makePreflight(paragraphs:Array(repeating:text,count:128),
+                                          leaves:Array(repeating:2,count:128),characters:256))
+    }
+
+    func testSingleParagraphDegradesAndMultipleNeverConfirmsSample() throws {
+        let single = try makePreflight(paragraphs:[["paragraph"]],leaves:[2],characters:2,
+                                       allowMultiple:true)
+        XCTAssertEqual(single.structure,.single)
+        let placeholder = try makePreflight(paragraphs:[hints],leaves:[0],characters:1,
+                                            selectionLocation:0,button:"开启语音聊天",
+                                            allowMultiple:true)
+        XCTAssertEqual(placeholder.structure,.single)
+        assertPaused(try makePreflight(paragraphs:[hints],leaves:[0],characters:1,
+                                       selectionLocation:0,button:"发送",allowMultiple:true))
+        let multi = try makePreflight(paragraphs:[[],[]],leaves:[1,1],characters:2,allowMultiple:true)
+        let snapshot = ComposerSnapshot(
+            text:"ab",selection:NSRange(location:2,length:0),
+            classes:["ProseMirror","ProseMirror-focused"],
+            groups:[.init(classes:[],leaves:[Data("a".utf8)]),
+                    .init(classes:[],leaves:[Data("b".utf8)])],
+            controls:controls(),icon:nil)
+        XCTAssertFalse(multi.matches(snapshot))
+    }
+
+    func testDefaultAndManualMenuGateKeepSingleParagraphOnly() throws {
+        let multi: [Set<String>] = [[],[]]
+        assertPaused(try makePreflight(paragraphs:multi,leaves:[1,1],characters:2,
+                                       allowMultiple:false))
+        assertPaused(try makePreflight(paragraphs:multi,leaves:[1,1],characters:2,
+                                       allowMultiple:nil))
+        XCTAssertEqual(try makePreflight(paragraphs:[[]],leaves:[1],characters:1,
+                                         allowMultiple:false).structure,.single)
+        XCTAssertFalse(Desktop.allowsMultipleParagraphs(requested:false,titleMenuOpen:false))
+        XCTAssertFalse(Desktop.allowsMultipleParagraphs(requested:false,titleMenuOpen:true))
+        XCTAssertFalse(Desktop.allowsMultipleParagraphs(requested:true,titleMenuOpen:true))
+        XCTAssertTrue(Desktop.allowsMultipleParagraphs(requested:true,titleMenuOpen:false))
     }
 }

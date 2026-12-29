@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import ResumeCore
 #if canImport(Darwin)
 import Darwin
@@ -82,7 +83,11 @@ public struct Usage: Sendable {
         return age >= 0 && age < 15
     }
     // Diagnostic only: this does not authorize a desktop submission.
-    public var allowed: Bool { ordinaryUsageAllowed == true && restrictionsClear && fresh(at:Date()) && windows.count == 2 && windows.allSatisfy { $0.used < 100 } }
+    public var allowed: Bool { allowed(at:Date()) }
+    func allowed(at now: Date) -> Bool {
+        ordinaryUsageAllowed == true && restrictionsClear && fresh(at:now) && windows.count == 2 &&
+            Set(windows.map(\.period)) == [300,10_080] && windows.allSatisfy { (0..<100).contains($0.used) }
+    }
     public var exhausted: [Date?] { windows.filter { $0.used >= 100 }.map(\.reset) }
 }
 
@@ -215,20 +220,34 @@ public final class RPC {
         }
         throw Problem("登录超时")
     }
+    // Foundation bridges JSON 0/1 to Bool and true/false to numbers. Permission
+    // and consumption are distinct facts and must keep their wire types.
+    private static func flag(_ raw: Any?) -> Bool? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+    private static func number(_ raw: Any?) -> Double? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), n.doubleValue.isFinite else { return nil }
+        return n.doubleValue
+    }
     public func usage() throws -> Usage {
         guard let account = try account() else { throw Problem("请先连接 ChatGPT") }
-        let d = try call("account/rateLimits/read")
+        // A slow pre-deadline request must never qualify as the post-reset read.
         let sampledAt = Date()
+        let d = try call("account/rateLimits/read")
         guard (try self.account()) == account else { throw Problem("账号已变更") }
         let buckets = d["rateLimitsByLimitId"] as? [String: [String: Any]]
+        if let raw = d["rateLimitsByLimitId"], !(raw is NSNull), buckets == nil {
+            throw Problem("无法核对额度分组")
+        }
         guard let quota = buckets?["codex"] ?? (buckets == nil ? d["rateLimits"] as? [String: Any] : nil) else {
             throw Problem("Codex 未返回账户额度")
         }
         let windows = ["primary", "secondary"].compactMap { key -> Usage.Window? in
             guard let w = quota[key] as? [String: Any],
                   let period = w["windowDurationMins"] as? Int,
-                  let used = w["usedPercent"] as? Double, (0...100).contains(used) else { return nil }
-            let reset = (w["resetsAt"] as? Double).map { Date(timeIntervalSince1970: $0) }
+                  let used = Self.number(w["usedPercent"]), (0...100).contains(used) else { return nil }
+            let reset = Self.number(w["resetsAt"]).flatMap { $0 > 0 ? Date(timeIntervalSince1970:$0) : nil }
             return Usage.Window(period: period, used: used, reset: reset)
         }
         guard Set(windows.map(\.period)) == Set([300, 10_080]), windows.count == 2 else {
@@ -237,11 +256,12 @@ public final class RPC {
         let restrictionsClear = (buckets ?? ["codex": quota]).values.allSatisfy { bucket in
             let reason = bucket["rateLimitReachedType"]
             return (reason == nil || reason is NSNull) && ["primary", "secondary"].allSatisfy { key in
-                guard let w = bucket[key] as? [String: Any] else { return true }
-                return (w["usedPercent"] as? Double).map { $0 < 100 } == true
+                guard let raw = bucket[key], !(raw is NSNull) else { return true }
+                guard let w = raw as? [String: Any], let used = Self.number(w["usedPercent"]) else { return false }
+                return (0..<100).contains(used)
             }
         }
-        return Usage(account: account, windows: windows, ordinaryUsageAllowed: d["ordinaryUsageAllowed"] as? Bool,
+        return Usage(account: account, windows: windows, ordinaryUsageAllowed: Self.flag(d["ordinaryUsageAllowed"]),
                      restrictionsClear: restrictionsClear, sampledAt: sampledAt, quotaID:Account.key(d["accountId"]))
     }
     public func thread(_ id: UUID, timeout: TimeInterval? = nil) throws -> [String: Any] {
@@ -295,7 +315,7 @@ public final class RPC {
     // threadSource is an analytics label. A desktop-created original can be
     // "agent_created_thread" without being a subagent.
     private static func isOriginal(_ row: [String: Any]) -> Bool {
-        row["archived"] as? Bool != true && row["ephemeral"] as? Bool != true &&
+        ["archived","ephemeral"].allSatisfy({ row[$0] == nil || flag(row[$0]) == false }) &&
             (row["parentThreadId"] == nil || row["parentThreadId"] is NSNull)
     }
 
@@ -328,20 +348,45 @@ public final class RPC {
             // A rejected filter must never cause a retry with a wider scope.
             throw ThreadScopeError.unavailable
         }
-        guard let rows = response["data"] as? [[String: Any]] else { throw ThreadScopeError.unavailable }
+        guard let rows = response["data"] as? [[String: Any]],
+              response["nextCursor"] == nil || response["nextCursor"] is NSNull ||
+              Account.key(response["nextCursor"]) != nil else { throw ThreadScopeError.unavailable }
         return (rows, response["nextCursor"] as? String)
     }
 
-    public func selectedJob(_ id: UUID) throws -> Job {
-        let rows = try indexedThreads(limit: 1, only: id).rows
-        guard rows.count == 1, let row = rows.first, Self.originalID(row) == id else {
+    func scopedRow(_ id: UUID) throws -> [String:Any] {
+        let page = try indexedThreads(limit: 1, only: id)
+        guard page.nextCursor == nil, page.rows.count == 1,
+              let row = page.rows.first, Self.originalID(row) == id else {
             throw ThreadScopeError.notVisible
         }
-        // Only the detail can establish the latest turn and the exact title.
-        guard Self.isInactive(row), let job = job(try thread(id), fallback: "指定任务") else {
+        return row
+    }
+
+    public func selectedJob(_ id: UUID) throws -> Job {
+        // The title and scope come from the thread. Only the newest descending
+        // header can establish an interruption. Never download the conversation
+        // or fall back to an older failure if this lookup is inconclusive.
+        var detail = try scopedMetadata(id,requireInactive:true)
+        let headers = try readHeaders(id)
+        detail["turns"] = [headers.rows[0]]
+        guard let job = job(detail, fallback: "指定任务") else {
             throw Problem("无法确认原任务最新状态或任务不符合条件")
         }
         return job
+    }
+
+    // A pending submission can already be running. Unlike selectedJob, a readback
+    // may inspect an active original but it may not change scope or read a child.
+    func scopedMetadata(_ id: UUID, requireInactive: Bool = false) throws -> [String:Any] {
+        let row = try scopedRow(id)
+        guard !requireInactive || Self.isInactive(row) else { throw Problem("原任务仍在运行或状态不明") }
+        let response = try call("thread/read", ["threadId":id.uuidString.lowercased(),"includeTurns":false])
+        guard let thread = response["thread"] as? [String:Any], Self.originalID(thread) == id else {
+            throw ThreadScopeError.notVisible
+        }
+        guard !requireInactive || Self.isInactive(thread) else { throw Problem("原任务仍在运行或状态不明") }
+        return thread
     }
 
     public func recentJobs() throws -> [Job] {

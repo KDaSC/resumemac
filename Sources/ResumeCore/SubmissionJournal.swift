@@ -31,6 +31,9 @@ public struct SubmissionRecord: Codable, Equatable, Sendable {
     public var stage: Stage
     public var updatedAt: Date
     public var successorTurn: UUID?
+    // The same successor can fail after a confirmed start. Older journals
+    // have no such timestamp and still decode without migration.
+    var observedStartAt: Date?
     public var canRetry: Bool { stage == .notSubmitted && attempt < 2 }
 }
 
@@ -150,6 +153,7 @@ public final class SubmissionJournal {
                 guard r.stage == .submitted, r.successorTurn == successor,
                       successor != r.binding.interruptedTurn else { throw SubmissionJournalError.invalidTransition }
                 r.stage = .started
+                r.observedStartAt = Date()
             }
         }
     }
@@ -166,13 +170,18 @@ public final class SubmissionJournal {
             }
             switch row.stage {
             case .unknown, .invocationPossible, .submitted: break
-            case .started, .failed: return row
+            case .started:
+                guard receipt == .failed else { return row }
+                row.observedStartAt = row.observedStartAt ?? row.updatedAt
+            case .failed: return row
             default: throw SubmissionJournalError.invalidTransition
             }
             row.successorTurn = successor
             switch receipt {
             case .delivered: row.stage = .submitted
-            case .started: row.stage = .started
+            case .started:
+                row.stage = .started
+                row.observedStartAt = Date()
             case .failed: row.stage = .failed
             }
             row.updatedAt = Date()

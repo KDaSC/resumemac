@@ -57,6 +57,116 @@ import XCTest
         XCTAssertEqual(c.desktopStatus,"未知 · 缺少 AXWebArea")
     }
 
+    func testUnmarkedWatchPinsDeadlineAndRejectsAnotherFailure() async {
+        let row = job(UUID().uuidString)
+        let c = setup(row)
+        c.enabled = true
+        let available = c.readUsage, reset = Date().addingTimeInterval(120)
+        c.readUsage = { [account] in
+            Usage(account:account,windows:[300,10080].map { .init(period:$0,used:100,reset:reset) },
+                  ordinaryUsageAllowed:false,restrictionsClear:false,sampledAt:Date(),quotaID:"fixture-route")
+        }
+        c.inspectPreview = { _,_ in XCTFail("提前唤醒或不同回合不得预检"); return .unknown("unexpected") }
+        _ = await c.check()
+        c.didWake()
+        c.readUsage = available
+        let next = await c.check()
+        XCTAssertEqual(next,reset.addingTimeInterval(60))
+        XCTAssertTrue(c.desktopStatus.contains("等待重置"))
+        let another = job(UUID().uuidString)
+        c.readTasks = { _,_ in ([another],nil) }
+        _ = await c.check()
+        XCTAssertTrue(c.desktopStatus.contains("原中断已变化"))
+        c.pause()
+        c.enabled = true
+        c.inspectPreview = { watch,_ in
+            XCTAssertTrue(watch.job.matches(another))
+            return .paused("仅检查元数据")
+        }
+        _ = await c.check()
+        XCTAssertEqual(c.desktopStatus,"暂停 · 仅检查元数据")
+    }
+
+    func testEarlyTaskOrQuotaFailureCannotEraseKnownReset() async {
+        let row = job(UUID().uuidString)
+        let c = setup(row)
+        c.enabled = true
+        let available = c.readUsage, read = c.readTasks
+        let reset = Date().addingTimeInterval(-35)
+        let due = reset.addingTimeInterval(60)
+        c.readUsage = { [account] in
+            Usage(account:account,windows:[300,10080].map { .init(period:$0,used:100,reset:reset) },
+                  ordinaryUsageAllowed:false,restrictionsClear:false,sampledAt:Date(),quotaID:"fixture-route")
+        }
+        c.inspectPreview = { _,_ in XCTFail("不应提前预检"); return .unknown("unexpected") }
+        c.readTasks = { _,_ in throw Problem("offline") }
+        let initial = await c.check()
+        XCTAssertEqual(initial,due)
+        c.didWake()
+        c.readUsage = available
+        let missingTask = await c.check()
+        XCTAssertEqual(missingTask,due)
+        c.readTasks = read
+        c.readUsage = { throw WireTimeout(method:"account/rateLimits/read") }
+        let timedOut = await c.check()
+        XCTAssertEqual(timedOut,due)
+        c.readUsage = available
+        let early = await c.check()
+        XCTAssertEqual(early,due)
+        XCTAssertTrue(c.desktopStatus.contains("等待重置"))
+    }
+
+    func testUnknownBlockingPeriodAndLaterResetCannotBeLostOnWake() async {
+        let c = setup(job(UUID().uuidString))
+        c.enabled = true
+        c.inspectPreview = { _,_ in XCTFail("重置不明或未到时间"); return .unknown("unexpected") }
+        let green = c.readUsage
+        let reset = Date().addingTimeInterval(150)
+        let later = reset.addingTimeInterval(220)
+        func blocked(_ weekly:Date?) -> @Sendable () throws -> Usage {
+            { [account] in
+                Usage(account:account,windows:[.init(period:300,used:100,reset:reset),
+                                                .init(period:10080,used:100,reset:weekly)],
+                      ordinaryUsageAllowed:false,restrictionsClear:false,sampledAt:Date(),quotaID:"fixture-route")
+            }
+        }
+        c.readUsage = blocked(nil)
+        _ = await c.check()
+        c.readUsage = green
+        _ = await c.check()
+        XCTAssertTrue(c.desktopStatus.contains("重置时间不明"))
+        c.readUsage = blocked(later)
+        _ = await c.check()
+        c.didWake()
+        c.readUsage = blocked(reset)
+        let next = await c.check()
+        XCTAssertEqual(next,later.addingTimeInterval(60))
+        c.readUsage = green
+        _ = await c.check()
+        XCTAssertEqual(c.quotaDue,next)
+        XCTAssertTrue(c.desktopStatus.contains("等待重置"))
+    }
+
+    func testFirstInterruptionStaysPinnedAcrossQuotaFailureAndLaterContinuation() async {
+        let row = job(UUID().uuidString), replacement = job(UUID().uuidString)
+        let c = setup(row)
+        c.enabled = true
+        let available = c.readUsage, original = c.readTasks
+        c.inspectPreview = { _,_ in XCTFail("用户已继续过"); return .unknown("unexpected") }
+        c.readUsage = { throw Problem("offline") }
+        _ = await c.check()
+        c.readTasks = { _,_ in ([replacement],nil) }
+        c.readUsage = available
+        _ = await c.check()
+        XCTAssertTrue(c.candidates.isEmpty)
+        XCTAssertTrue(c.desktopStatus.contains("原中断已变化"))
+        // A subsequent stale backend view must not resurrect the original.
+        c.readTasks = original
+        _ = await c.check()
+        XCTAssertTrue(c.candidates.isEmpty)
+        XCTAssertTrue(c.desktopStatus.contains("原中断已变化"))
+    }
+
     func testChangedTurnBlocksBeforeProbe() async {
         let c = setup(job())
         await c.register()

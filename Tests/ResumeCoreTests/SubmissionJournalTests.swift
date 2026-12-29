@@ -26,6 +26,28 @@ final class SubmissionJournalTests: XCTestCase {
         _ = try restarted.finish(b, token: second.token, evidence: .definitelyNotInvoked)
         XCTAssertThrowsError(try SubmissionJournal(directory: dir).reserve(b))
     }
+    func testFailureAfterStartKeepsOriginalSuccessorAndNeverReopensSubmission() throws {
+        let dir = try folder(), b = binding(), successor = UUID()
+        let journal = SubmissionJournal(directory:dir)
+        let token = try journal.reserve(b).token
+        _ = try journal.prepared(b,token:token)
+        _ = try journal.arm(b,token:token)
+        _ = try journal.finish(b,token:token,evidence:.uncertain)
+        func read(_ receipt:SubmissionJournal.Receipt, id:UUID) throws -> SubmissionRecord {
+            try SubmissionJournal(directory:dir).reconcile(b,request:token,successor:id,receipt:receipt)
+        }
+        let start = try read(.started,id:successor)
+        XCTAssertNotNil(start.observedStartAt)
+        XCTAssertThrowsError(try read(.failed,id:UUID()))
+        XCTAssertEqual(try read(.delivered,id:successor),start)
+        let failed = try read(.failed,id:successor)
+        XCTAssertEqual(failed.stage,.failed)
+        XCTAssertEqual(failed.observedStartAt,start.observedStartAt)
+        XCTAssertEqual(try read(.started,id:successor),failed)
+        XCTAssertEqual(failed.attempt,1)
+        XCTAssertFalse(failed.canRetry)
+        XCTAssertThrowsError(try SubmissionJournal(directory:dir).reserve(b))
+    }
     func testCrashAtEachPreSubmissionBoundaryNeverDispatchesAgain() throws {
         for stage in 0...2 {
             let dir = try folder(), b = binding()

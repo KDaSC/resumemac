@@ -1,12 +1,16 @@
 import Foundation
 public enum Submission { case notSubmitted, submitted, unknown }
 public enum Policy {
+    package static func resetDeadline(_ exhaustedResets: [Date?]) -> Date? {
+        guard exhaustedResets.allSatisfy({ $0?.timeIntervalSince1970.isFinite == true }),
+              let last = exhaustedResets.compactMap({ $0 }).max() else { return nil }
+        return last.addingTimeInterval(60)
+    }
     public static func next(now: Date, exhaustedResets: [Date?]) -> Date {
-        guard !exhaustedResets.isEmpty, exhaustedResets.allSatisfy({ $0 != nil }),
-              let last = exhaustedResets.compactMap({ $0 }).max(), last.addingTimeInterval(60) > now else {
+        guard let due = resetDeadline(exhaustedResets), due > now else {
             return now.addingTimeInterval(3600)
         }
-        return last.addingTimeInterval(60)
+        return due
     }
     public static func canRetry(_ signal: Submission, attempts: Int) -> Bool {
         signal == .notSubmitted && attempts == 1
